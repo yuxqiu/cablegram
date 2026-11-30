@@ -1,0 +1,118 @@
+//! Which screen edge each port's card goes on.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::str::FromStr;
+
+use crate::observation::PortName;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Side {
+    Left,
+    Right,
+}
+
+impl FromStr for Side {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, String> {
+        match s {
+            "left" => Ok(Side::Left),
+            "right" => Ok(Side::Right),
+            other => Err(format!("side must be left or right, not {other:?}")),
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum SideError {
+    /// A port with no usable side. The firmware's `physical_location` is
+    /// often placeholder data (docs/DECISIONS.md), so the user is asked.
+    Unknown { port: PortName, firmware_says: Option<String> },
+    /// A side was given for a port this machine doesn't have.
+    NoSuchPort(PortName),
+}
+
+impl fmt::Display for SideError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            SideError::Unknown { port: PortName(port), firmware_says } => {
+                match firmware_says {
+                    Some(value) => write!(f, "{port}: firmware gives horizontal_position {value:?}")?,
+                    None => write!(f, "{port}: firmware gives no physical_location")?,
+                }
+                write!(f, "; pass --side {port}=left or --side {port}=right")
+            }
+            SideError::NoSuchPort(PortName(port)) => {
+                write!(f, "--side {port}: there is no /sys/class/typec/{port}")
+            }
+        }
+    }
+}
+
+/// Each port's side: the user's choice where given, else the firmware's
+/// `physical_location/horizontal_position` when it is `left` or `right`.
+pub fn resolve_sides(
+    firmware: &BTreeMap<PortName, Option<String>>,
+    overrides: &BTreeMap<PortName, Side>,
+) -> Result<BTreeMap<PortName, Side>, SideError> {
+    if let Some(port) = overrides.keys().find(|port| !firmware.contains_key(port)) {
+        return Err(SideError::NoSuchPort(port.clone()));
+    }
+    firmware
+        .iter()
+        .map(|(port, position)| {
+            let side = overrides
+                .get(port)
+                .copied()
+                .or_else(|| position.as_deref().and_then(|v| v.parse().ok()))
+                .ok_or_else(|| SideError::Unknown { port: port.clone(), firmware_says: position.clone() })?;
+            Ok((port.clone(), side))
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn port(name: &str) -> PortName {
+        PortName(name.into())
+    }
+
+    fn firmware(entries: &[(&str, Option<&str>)]) -> BTreeMap<PortName, Option<String>> {
+        entries.iter().map(|(p, v)| (port(p), v.map(String::from))).collect()
+    }
+
+    #[test]
+    fn firmware_side_is_the_default_and_overrides_win() {
+        let fw = firmware(&[("port0", Some("left")), ("port1", Some("left"))]);
+        let overrides = BTreeMap::from([(port("port1"), Side::Right)]);
+        let sides = resolve_sides(&fw, &overrides).unwrap();
+        assert_eq!(sides[&port("port0")], Side::Left);
+        assert_eq!(sides[&port("port1")], Side::Right);
+    }
+
+    #[test]
+    fn center_without_override_is_an_error_naming_the_fix() {
+        let err = resolve_sides(&firmware(&[("port0", Some("center"))]), &BTreeMap::new()).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "port0: firmware gives horizontal_position \"center\"; pass --side port0=left or --side port0=right"
+        );
+    }
+
+    #[test]
+    fn override_covers_a_port_without_firmware_data() {
+        let overrides = BTreeMap::from([(port("port0"), Side::Left)]);
+        let sides = resolve_sides(&firmware(&[("port0", None)]), &overrides).unwrap();
+        assert_eq!(sides[&port("port0")], Side::Left);
+    }
+
+    #[test]
+    fn override_for_a_missing_port_is_an_error() {
+        let overrides = BTreeMap::from([(port("port9"), Side::Left)]);
+        let err = resolve_sides(&firmware(&[("port0", Some("left"))]), &overrides).unwrap_err();
+        assert_eq!(err, SideError::NoSuchPort(port("port9")));
+    }
+}

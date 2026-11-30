@@ -1,0 +1,28 @@
+# Handoff
+
+Last updated: 2026-12-01 06:00 UTC
+
+## Current state
+
+- **Workspace.**
+  - `crates/ucsi`: pure UCSI encoding and decoding: typed status, two-page PDO reads.
+  - `crates/cablegram-powerd`: root helper. Its lib holds the rules shared with the popup: `PortName`, `is_plugged`, report naming and atomic writing, `PortPower`.
+  - `crates/cablegram`: card, tracker, placement (pure); sysfs_source (I/O); ui (GTK layer-shell); main (wiring).
+- **Flake.** Packages, a dev shell, `nixosModules.default` (hardened `cablegram-powerd.service`) and `homeManagerModules.default` (`services.cablegram` with `sides`). `nix flake check` passes; it builds both packages with their tests and asserts on the generated units.
+- **Tests.**
+  - 68 Cargo tests pass (the rest belonged to the deleted `cable-probe`). The fixture integration suite passed 40 of 40 release runs after the timing fix.
+  - `scripts/headless-e2e.sh` passes 14 checks, on both the dev build and the Nix build: startup refusal, card text on each edge, the slide-in animation, still visible at 3.5 s, gone after 4 s plus the fade, removed on unplug in under a second, two cards stacking.
+  - The fixture and slide-in checks were each shown to fail on a deliberately broken build.
+- **Thermos.** Two rounds, two reviewers each. All findings applied. Decisions are in `docs/DECISIONS.md`.
+- **Name, README and license.** The project is cablegram (`github:yuxqiu/cablegram`). `README.md` is written; `LICENSE` is MIT, copyright yuxqiu.
+- **Hardware.** The user ran the helper and the popup on real plugs of the USB4 monitor; both showed what happened correctly (`docs/hardware-findings.md`, "First real-plug run"). Not yet checked: the NixOS and Home Manager modules on a real boot, and plugs of other devices (USB stick, phone).
+
+## Next actions
+
+1. The user moves the project directory from `cable` to `cablegram`.
+2. User: enable `services.cablegram-powerd` (NixOS) and `services.cablegram` (Home Manager) once, and check both services on a real boot.
+3. Plug a USB stick and a phone. Optionally run `udevadm monitor --kernel --subsystem-match=typec --subsystem-match=usb` to measure the gap behind `PLUG_LOOKBACK`.
+
+## Blockers
+
+The hardware checks need the user (root, physical plugging).

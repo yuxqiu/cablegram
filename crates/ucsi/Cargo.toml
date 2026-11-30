@@ -1,0 +1,10 @@
+[package]
+name = "ucsi"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "Encodes UCSI read commands and decodes their responses, for the kernel's UCSI debugfs interface"
+publish = false
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }

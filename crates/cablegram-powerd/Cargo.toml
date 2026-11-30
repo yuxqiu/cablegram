@@ -1,0 +1,14 @@
+[package]
+name = "cablegram-powerd"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "Root helper: reads USB-PD charger profiles through UCSI debugfs and publishes them as JSON under /run"
+publish = false
+
+[dependencies]
+ucsi = { path = "../ucsi" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+clap = { version = "4", features = ["derive"] }
+usbeehive = { version = "0.12.1", default-features = false, features = ["sysfs", "watch"] }
