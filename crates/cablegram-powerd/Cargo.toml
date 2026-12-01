@@ -1,6 +1,6 @@
 [package]
 name = "cablegram-powerd"
-version = "0.1.0"
+version.workspace = true
 edition.workspace = true
 license.workspace = true
 description = "Root helper: reads USB-PD charger profiles through UCSI debugfs and publishes them as JSON under /run"

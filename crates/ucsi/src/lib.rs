@@ -75,8 +75,14 @@ impl PdoPage {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Command {
     /// Source PDOs advertised by `owner`.
-    SourcePdos { connector: Connector, owner: PdoOwner, page: PdoPage },
-    ConnectorStatus { connector: Connector },
+    SourcePdos {
+        connector: Connector,
+        owner: PdoOwner,
+        page: PdoPage,
+    },
+    ConnectorStatus {
+        connector: Connector,
+    },
 }
 
 impl Command {
@@ -85,7 +91,11 @@ impl Command {
         // ucsi.h: UCSI_GET_PDOS = 0x10, UCSI_GET_CONNECTOR_STATUS = 0x12,
         // UCSI_CONNECTOR_NUMBER(n) = n << 16.
         match self {
-            Command::SourcePdos { connector, owner, page } => {
+            Command::SourcePdos {
+                connector,
+                owner,
+                page,
+            } => {
                 let (offset, count) = (u64::from(page.offset()), page.capacity() as u64);
                 0x10 | (u64::from(connector.0) << 16)
                     | (u64::from(owner == PdoOwner::Partner) << 23) // UCSI_GET_PDOS_PARTNER_PDO
@@ -155,7 +165,11 @@ impl Response {
         }
         // ucsi.c passes PWR_DIR to typec_set_pwr_role(), where
         // TYPEC_SINK = 0 and TYPEC_SOURCE = 1 (include/linux/usb/typec.h).
-        let role = if first & (1 << 20) != 0 { PowerRole::Source } else { PowerRole::Sink };
+        let role = if first & (1 << 20) != 0 {
+            PowerRole::Source
+        } else {
+            PowerRole::Sink
+        };
         // UCSI_CONSTAT_PWR_OPMODE_*: 0 none, 1 default, 2 BC, 3 PD,
         // 4 Type-C 1.5 A, 5 Type-C 3.0 A.
         let supply = match (first >> 16) & 0x7 {
@@ -181,7 +195,9 @@ pub enum ConnectorStatus {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Supply {
     /// A USB-PD contract; `rdo` is the Request Data Object behind it.
-    PowerDelivery { rdo: u32 },
+    PowerDelivery {
+        rdo: u32,
+    },
     NoPowerDelivery(NonPdMode),
 }
 
@@ -222,10 +238,25 @@ impl PowerRole {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Pdo {
-    Fixed { voltage_mv: u32, max_current_ma: u32 },
-    Battery { min_voltage_mv: u32, max_voltage_mv: u32, max_power_mw: u32 },
-    Variable { min_voltage_mv: u32, max_voltage_mv: u32, max_current_ma: u32 },
-    Pps { min_voltage_mv: u32, max_voltage_mv: u32, max_current_ma: u32 },
+    Fixed {
+        voltage_mv: u32,
+        max_current_ma: u32,
+    },
+    Battery {
+        min_voltage_mv: u32,
+        max_voltage_mv: u32,
+        max_power_mw: u32,
+    },
+    Variable {
+        min_voltage_mv: u32,
+        max_voltage_mv: u32,
+        max_current_ma: u32,
+    },
+    Pps {
+        min_voltage_mv: u32,
+        max_voltage_mv: u32,
+        max_current_ma: u32,
+    },
     /// An augmented PDO subtype the kernel's `pd.h` does not decode.
     OtherAugmented { raw: u32 },
 }
@@ -281,7 +312,10 @@ impl Contract {
 #[derive(Debug, PartialEq, Eq)]
 pub enum ContractError {
     /// The RDO points past the PDOs the source advertised.
-    NoSuchPdo { object_position: u8, pdo_count: usize },
+    NoSuchPdo {
+        object_position: u8,
+        pdo_count: usize,
+    },
     /// A variable, battery or unknown supply: the RDO alone does not fix the
     /// voltage.
     VoltageNotDetermined(Pdo),
@@ -290,12 +324,18 @@ pub enum ContractError {
 impl fmt::Display for ContractError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            ContractError::NoSuchPdo { object_position, pdo_count } => write!(
+            ContractError::NoSuchPdo {
+                object_position,
+                pdo_count,
+            } => write!(
                 f,
                 "the contract selects PDO {object_position}, but the source advertised {pdo_count}"
             ),
             ContractError::VoltageNotDetermined(pdo) => {
-                write!(f, "the contract selects {pdo:?}, whose voltage the RDO doesn't fix")
+                write!(
+                    f,
+                    "the contract selects {pdo:?}, whose voltage the RDO doesn't fix"
+                )
             }
         }
     }
@@ -308,7 +348,10 @@ pub fn contract(source_pdos: &[u32], rdo: u32) -> Result<Contract, ContractError
     let index = usize::from(object_position)
         .checked_sub(1)
         .filter(|i| *i < source_pdos.len())
-        .ok_or(ContractError::NoSuchPdo { object_position, pdo_count: source_pdos.len() })?;
+        .ok_or(ContractError::NoSuchPdo {
+            object_position,
+            pdo_count: source_pdos.len(),
+        })?;
     let (voltage_mv, current_ma) = match Pdo::decode(source_pdos[index]) {
         // pd.h: RDO_FIXED_OP_CURR_SHIFT 10, 10 mA units.
         Pdo::Fixed { voltage_mv, .. } => (voltage_mv, ((rdo >> 10) & 0x3ff) * 10),
@@ -317,7 +360,11 @@ pub fn contract(source_pdos: &[u32], rdo: u32) -> Result<Contract, ContractError
         Pdo::Pps { .. } => (((rdo >> 9) & 0x7ff) * 20, (rdo & 0x7f) * 50),
         other => return Err(ContractError::VoltageNotDetermined(other)),
     };
-    Ok(Contract { object_position, voltage_mv, current_ma })
+    Ok(Contract {
+        object_position,
+        voltage_mv,
+        current_ma,
+    })
 }
 
 #[cfg(test)]
@@ -334,15 +381,27 @@ mod tests {
 
     #[test]
     fn encodes_the_pdo_query_that_was_run_by_hand() {
-        let first = Command::SourcePdos { connector: PORT1, owner: PdoOwner::Partner, page: PdoPage::First };
+        let first = Command::SourcePdos {
+            connector: PORT1,
+            owner: PdoOwner::Partner,
+            page: PdoPage::First,
+        };
         assert_eq!(first.encode(), 0x7_0082_0010);
-        let second = Command::SourcePdos { connector: PORT1, owner: PdoOwner::Partner, page: PdoPage::Second };
+        let second = Command::SourcePdos {
+            connector: PORT1,
+            owner: PdoOwner::Partner,
+            page: PdoPage::Second,
+        };
         assert_eq!(second.encode(), 0x6_0482_0010);
     }
 
     #[test]
     fn local_pdo_query_clears_the_partner_bit() {
-        let cmd = Command::SourcePdos { connector: PORT1, owner: PdoOwner::Local, page: PdoPage::First };
+        let cmd = Command::SourcePdos {
+            connector: PORT1,
+            owner: PdoOwner::Local,
+            page: PdoPage::First,
+        };
         assert_eq!(cmd.encode(), 0x7_0002_0010);
     }
 
@@ -355,7 +414,10 @@ mod tests {
 
     #[test]
     fn encodes_connector_status() {
-        assert_eq!(Command::ConnectorStatus { connector: PORT1 }.encode(), 0x2_0012);
+        assert_eq!(
+            Command::ConnectorStatus { connector: PORT1 }.encode(),
+            0x2_0012
+        );
     }
 
     #[test]
@@ -371,10 +433,18 @@ mod tests {
             .into_iter()
             .map(Pdo::decode)
             .collect();
-        let fixed = |v, a| Pdo::Fixed { voltage_mv: v, max_current_ma: a };
+        let fixed = |v, a| Pdo::Fixed {
+            voltage_mv: v,
+            max_current_ma: a,
+        };
         assert_eq!(
             pdos,
-            vec![fixed(5000, 3000), fixed(9000, 3000), fixed(15000, 3000), fixed(20000, 4500)]
+            vec![
+                fixed(5000, 3000),
+                fixed(9000, 3000),
+                fixed(15000, 3000),
+                fixed(20000, 4500)
+            ]
         );
     }
 
@@ -430,25 +500,48 @@ mod tests {
         // Object position 4, operating current 450 × 10 mA.
         let rdo = (4 << 28) | (450 << 10) | 450;
         let c = contract(&pdos, rdo).unwrap();
-        assert_eq!(c, Contract { object_position: 4, voltage_mv: 20000, current_ma: 4500 });
+        assert_eq!(
+            c,
+            Contract {
+                object_position: 4,
+                voltage_mv: 20000,
+                current_ma: 4500
+            }
+        );
         assert_eq!(c.power_mw(), 90_000);
     }
 
     #[test]
     fn captured_status_and_pdos_give_a_90_watt_contract() {
         let status = Response::parse(CAPTURED_STATUS).unwrap().connector_status();
-        let ConnectorStatus::Connected { role: PowerRole::Sink, supply: Supply::PowerDelivery { rdo } } = status else {
+        let ConnectorStatus::Connected {
+            role: PowerRole::Sink,
+            supply: Supply::PowerDelivery { rdo },
+        } = status
+        else {
             panic!("expected a PD sink, got {status:?}");
         };
         let pdos = Response::parse(CAPTURED_PDOS).unwrap().pdos();
         let c = contract(&pdos, rdo).unwrap();
-        assert_eq!(c, Contract { object_position: 4, voltage_mv: 20000, current_ma: 4500 });
+        assert_eq!(
+            c,
+            Contract {
+                object_position: 4,
+                voltage_mv: 20000,
+                current_ma: 4500
+            }
+        );
         assert_eq!(c.power_mw(), 90_000);
     }
 
     #[test]
     fn captured_empty_pdo_page_has_no_pdos() {
-        assert!(Response::parse(CAPTURED_PDOS_5_TO_7).unwrap().pdos().is_empty());
+        assert!(
+            Response::parse(CAPTURED_PDOS_5_TO_7)
+                .unwrap()
+                .pdos()
+                .is_empty()
+        );
     }
 
     #[test]
@@ -459,7 +552,11 @@ mod tests {
         let rdo = (1 << 28) | (450 << 9) | 40;
         assert_eq!(
             contract(&[pps], rdo).unwrap(),
-            Contract { object_position: 1, voltage_mv: 9000, current_ma: 2000 }
+            Contract {
+                object_position: 1,
+                voltage_mv: 9000,
+                current_ma: 2000
+            }
         );
     }
 
@@ -467,7 +564,10 @@ mod tests {
     fn rdo_past_the_pdo_list_is_an_error() {
         assert_eq!(
             contract(&[0x2f81912c], 2 << 28),
-            Err(ContractError::NoSuchPdo { object_position: 2, pdo_count: 1 })
+            Err(ContractError::NoSuchPdo {
+                object_position: 2,
+                pdo_count: 1
+            })
         );
     }
 }

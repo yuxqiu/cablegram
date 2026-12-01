@@ -42,7 +42,9 @@ fn main() -> ExitCode {
     let args = Args::parse();
     // The one failure that won't fix itself on a later uevent.
     if let Err(e) = fs::read_dir(DEBUGFS) {
-        eprintln!("cannot read {DEBUGFS} ({e}); cablegram-powerd must run as root with debugfs mounted");
+        eprintln!(
+            "cannot read {DEBUGFS} ({e}); cablegram-powerd must run as root with debugfs mounted"
+        );
         return ExitCode::from(EXIT_CANNOT_RUN);
     }
     match run(&args) {
@@ -152,7 +154,9 @@ fn ucsi_debugfs_dir(port_dir: &Path) -> Result<PathBuf, String> {
 /// response must not interleave with another writer's: every cablegram-powerd
 /// process holds an exclusive lock on the `command` file for the pair.
 fn send_command(debugfs_dir: &Path, cmd: Command) -> Result<Response, Box<dyn std::error::Error>> {
-    let mut command = OpenOptions::new().write(true).open(debugfs_dir.join("command"))?;
+    let mut command = OpenOptions::new()
+        .write(true)
+        .open(debugfs_dir.join("command"))?;
     command.lock()?;
     command.write_all(format!("{:#x}\n", cmd.encode()).as_bytes())?;
     let text = fs::read_to_string(debugfs_dir.join("response"))?;

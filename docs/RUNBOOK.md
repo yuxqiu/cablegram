@@ -2,13 +2,15 @@
 
 ## Development shell
 
-`shell.nix` has the Rust toolchain and the system libraries (libudev, GTK 4, gtk4-layer-shell). The flake exposes it as `devShells.default`.
+`nix develop` gives the Rust toolchain, the system libraries (libudev, GTK 4, gtk4-layer-shell), clippy and rustfmt from the flake-locked nixpkgs (so they match CI), and the tools `scripts/headless-e2e.sh` needs.
 
 ```sh
-nix develop            # or: nix-shell
+nix develop
 cargo build
-cargo test             # whole workspace
-cargo clippy --workspace --all-targets
+cargo test                                               # whole workspace
+cargo clippy --workspace --all-targets -- --deny warnings   # as CI runs it
+cargo fmt --all
+nix fmt                                                  # Nix files
 ```
 
 The flake only sees files in the git index, so `git add` new files before running `nix` commands.
@@ -19,14 +21,26 @@ The flake only sees files in the git index, so `git add` new files before runnin
 |---|---|---|
 | Unit | `cargo test` | `ucsi` decoding (including captured firmware responses); `cablegram-powerd` report logic against a fake firmware; the popup's card text, tracker timing and attribution, and side resolution |
 | Fixture integration | `cargo test -p cablegram --test sysfs_source` | The popup's I/O layer against hand-built sysfs trees and report files, plus source → tracker → card end to end |
-| Nix | `nix flake check` | Builds both packages (running their tests in the sandbox) and evaluates the NixOS and Home Manager modules, asserting on the generated services |
-| Headless GUI | `scripts/headless-e2e.sh` | Runs the real `cablegram` binary in a headless sway against a fixture tree and "plugs" devices by editing it. Checks:
-  - it refuses to start when a port has no side
-  - each card appears on the right edge (grim screenshots) and says the expected text (the popup logs every card)
-  - the card slides in (partly drawn early in the animation)
-  - it is still visible at 3.5 s and gone after 4 s plus the fade
-  - unplugging removes it in under its 4 s
-  - two cards on one edge stack Exits non-zero on failure. `BIN=…` tests another binary (e.g. `$(nix build --print-out-paths .#cablegram)/bin/cablegram`); `WORK=…` keeps logs and screenshots there. |
+| Nix (what CI runs) | `nix flake check` | Builds both packages (running their tests in the sandbox); Clippy and rustdoc on the workspace with warnings denied; rustfmt and nixfmt; and the NixOS and Home Manager modules, asserting on the generated services |
+| Headless GUI | `scripts/headless-e2e.sh` | The real `cablegram` binary in a headless sway (see below) |
+
+`scripts/headless-e2e.sh` runs the real binary against a fixture tree and "plugs" devices by editing it. It checks that:
+
+- it refuses to start when a port has no side
+- each card appears on the right edge (grim screenshots) and says the expected text (the popup logs every card)
+- the card slides in (partly drawn early in the animation)
+- it is still visible at 3.5 s and gone after 4 s plus the fade
+- unplugging removes it in under its 4 s
+- two cards on one edge stack
+
+It exits non-zero on failure. `BIN=…` tests another binary (e.g. `$(nix build --print-out-paths .#cablegram)/bin/cablegram`); `WORK=…` keeps logs and screenshots there. CI doesn't run it: it needs a Wayland compositor.
+
+## Release
+
+1. Set `version` in `[workspace.package]` of `Cargo.toml` (every crate and the Nix packages read it from there), commit, push.
+2. Publish a GitHub release tagged `vX.Y.Z` with the same version. `.github/workflows/release.yml` checks the tag against `Cargo.toml`, builds and tests both binaries for x86_64 and aarch64 on Ubuntu 24.04 (building gtk4-layer-shell 1.3.0 from source, since 24.04 doesn't package it), and uploads `cablegram-vX.Y.Z-<arch>-linux.tar.gz` with a checksum.
+
+The binaries link GTK 4 (4.12 or newer) and gtk4-layer-shell dynamically; users need both installed.
 
 ## Run on real hardware
 

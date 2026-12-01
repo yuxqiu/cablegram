@@ -6,5 +6,5 @@
 pub mod card;
 pub mod observation;
 pub mod placement;
-pub mod tracker;
 pub mod sysfs_source;
+pub mod tracker;

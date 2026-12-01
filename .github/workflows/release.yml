@@ -1,0 +1,90 @@
+name: Release
+
+# Publishing a GitHub release (tag `vX.Y.Z`) builds Linux binaries of
+# cablegram and cablegram-powerd and attaches them, with checksums, to that
+# release.
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag to (re)build, e.g. v0.1.0
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  TAG: ${{ github.event.release.tag_name || inputs.tag }}
+
+jobs:
+  verify:
+    name: Tag matches the workspace version
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.TAG }}
+      - name: Compare
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+          if [ "${TAG#v}" != "$version" ]; then
+            echo "::error::release tag $TAG does not match the workspace version $version in Cargo.toml"
+            exit 1
+          fi
+
+  build:
+    name: Build (${{ matrix.arch }})
+    needs: verify
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # 24.04: cablegram needs GTK 4.12 or newer, and 22.04 ships 4.6.
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    permissions:
+      contents: write # upload release assets
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.TAG }}
+      - name: Install build dependencies
+        run: sudo apt-get update && sudo apt-get install --yes --no-install-recommends pkg-config libudev-dev libgtk-4-dev libwayland-dev wayland-protocols meson ninja-build
+      # Ubuntu packages gtk4-layer-shell only from 24.10 on (Launchpad
+      # publishing history), so it is built here. v1.3.0 is the version
+      # nixpkgs ships.
+      - name: Build gtk4-layer-shell
+        run: |
+          git clone --depth 1 --branch v1.3.0 https://github.com/wmww/gtk4-layer-shell "$RUNNER_TEMP/gtk4-layer-shell"
+          meson setup "$RUNNER_TEMP/gtk4-layer-shell/build" "$RUNNER_TEMP/gtk4-layer-shell" --prefix=/usr \
+            -Dintrospection=false -Dvapi=false -Dsmoke-tests=false
+          sudo ninja -C "$RUNNER_TEMP/gtk4-layer-shell/build" install
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build
+        run: cargo build --release --locked --workspace
+      - name: Test
+        run: cargo test --release --locked --workspace
+      - name: Smoke test
+        run: |
+          target/release/cablegram --help
+          target/release/cablegram-powerd --help
+      - name: Package
+        id: package
+        run: |
+          name="cablegram-${TAG}-${{ matrix.arch }}-linux"
+          mkdir "$name"
+          cp target/release/cablegram target/release/cablegram-powerd README.md LICENSE "$name/"
+          tar --create --gzip --file "$name.tar.gz" "$name"
+          sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
+          echo "files=$name.tar.gz $name.tar.gz.sha256" >> "$GITHUB_OUTPUT"
+      - name: Upload to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$TAG" ${{ steps.package.outputs.files }} --clobber --repo "$GITHUB_REPOSITORY"

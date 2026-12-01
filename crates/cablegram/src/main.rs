@@ -37,7 +37,9 @@ struct Args {
 }
 
 fn parse_side(arg: &str) -> Result<(PortName, Side), String> {
-    let (port, side) = arg.split_once('=').ok_or("expected PORT=left or PORT=right")?;
+    let (port, side) = arg
+        .split_once('=')
+        .ok_or("expected PORT=left or PORT=right")?;
     Ok((PortName(port.to_string()), side.parse()?))
 }
 
@@ -71,7 +73,11 @@ fn run(args: Args) -> Result<(), String> {
     // A reading's time is taken before it starts, here as in `step`.
     let read_at = Instant::now();
     let initial = source.observe();
-    let firmware = initial.ports.iter().map(|(name, port)| (name.clone(), port.firmware_position.clone())).collect();
+    let firmware = initial
+        .ports
+        .iter()
+        .map(|(name, port)| (name.clone(), port.firmware_position.clone()))
+        .collect();
     let overrides: BTreeMap<_, _> = args.sides.into_iter().collect();
     let sides = placement::resolve_sides(&firmware, &overrides).map_err(|e| e.to_string())?;
     let app = Rc::new(RefCell::new(App {
@@ -143,7 +149,12 @@ fn step(app: &Rc<RefCell<App>>, decide: fn(&mut App, Instant) -> Vec<Effect>) {
     if let Some(deadline) = state.tracker.next_deadline(now) {
         // GLib timers count whole milliseconds and truncate; round up so the
         // tick never runs before its deadline.
-        let delay = Duration::from_millis(deadline.saturating_duration_since(now).as_micros().div_ceil(1000) as u64);
+        let delay = Duration::from_millis(
+            deadline
+                .saturating_duration_since(now)
+                .as_micros()
+                .div_ceil(1000) as u64,
+        );
         let app_for_tick = app.clone();
         state.tick = Some(glib::timeout_add_local_once(delay, move || {
             step(&app_for_tick, |state, now| {

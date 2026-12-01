@@ -1,6 +1,12 @@
-# `nix flake check`: build both packages (which runs their Cargo tests) and
-# evaluate both modules, asserting on the generated service.
-{ self, pkgs, lib, nixpkgs }:
+# `nix flake check`: build both packages (which runs their Cargo tests),
+# Clippy and rustdoc on the whole workspace with warnings denied, rustfmt,
+# and both modules, asserting on the generated services. This is what CI runs.
+{
+  self,
+  pkgs,
+  lib,
+  nixpkgs,
+}:
 let
   system = pkgs.stdenv.hostPlatform.system;
 
@@ -11,8 +17,12 @@ let
       {
         services.cablegram-powerd.enable = true;
         boot.loader.grub.enable = false;
-        fileSystems."/" = { device = "/dev/null"; fsType = "ext4"; };
-        system.stateVersion = "25.11";
+        fileSystems."/" = {
+          device = "/dev/null";
+          fsType = "ext4";
+        };
+        # Required by NixOS but irrelevant to an unbooted check system.
+        system.stateVersion = lib.trivial.release;
       }
     ];
   };
@@ -25,13 +35,58 @@ let
     modules = [
       self.homeManagerModules.default
       { options.systemd.user.services = lib.mkOption { type = lib.types.attrsOf lib.types.anything; }; }
-      { services.cablegram = { enable = true; sides = { port0 = "right"; port1 = "left"; }; }; }
+      {
+        services.cablegram = {
+          enable = true;
+          sides = {
+            port0 = "right";
+            port1 = "left";
+          };
+        };
+      }
     ];
   };
   popupService = home.config.systemd.user.services.cablegram;
+
+  # Workspace-wide checks reuse the cablegram package's sources, vendored
+  # crates and build inputs, and replace its build with one command.
+  workspaceCheck =
+    name: nativeBuildInputs: command:
+    self.packages.${system}.cablegram.overrideAttrs (old: {
+      pname = "cablegram-${name}";
+      nativeBuildInputs = old.nativeBuildInputs ++ nativeBuildInputs;
+      buildPhase = command;
+      doCheck = false;
+      installPhase = "touch $out";
+    });
 in
 {
   inherit (self.packages.${system}) cablegram-powerd cablegram;
+
+  clippy = workspaceCheck "clippy" [
+    pkgs.clippy
+  ] "cargo clippy --offline --locked --workspace --all-targets -- --deny warnings";
+
+  # A doc link to a removed item fails.
+  doc =
+    workspaceCheck "doc" [ ]
+      "RUSTDOCFLAGS='--deny warnings' cargo doc --offline --locked --workspace --no-deps --document-private-items";
+
+  fmt =
+    pkgs.runCommand "cablegram-fmt"
+      {
+        nativeBuildInputs = [
+          pkgs.cargo
+          pkgs.rustfmt
+          pkgs.nixfmt
+        ];
+      }
+      ''
+        cd ${self}
+        cargo fmt --all --check
+        nixfmt --check flake.nix nix/*.nix
+        touch $out
+      '';
 
   nixos-module = pkgs.runCommand "cablegram-powerd-nixos-module" { } ''
     unit=${powerdUnit}/cablegram-powerd.service
@@ -47,9 +102,14 @@ in
   home-manager-module =
     let
       expected = lib.escapeShellArgs [
-        (lib.getExe self.packages.${system}.cablegram) "--side" "port0=right" "--side" "port1=left"
+        (lib.getExe self.packages.${system}.cablegram)
+        "--side"
+        "port0=right"
+        "--side"
+        "port1=left"
       ];
-    in assert popupService.Service.ExecStart == expected;
+    in
+    assert popupService.Service.ExecStart == expected;
     assert popupService.Install.WantedBy == [ "graphical-session.target" ];
     pkgs.runCommand "cablegram-home-manager-module" { } "touch $out";
 }

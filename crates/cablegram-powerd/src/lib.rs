@@ -8,7 +8,10 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-use ucsi::{Command, Connector, ConnectorStatus, Contract, NonPdMode, Pdo, PdoPage, PowerRole, Response, Supply};
+use ucsi::{
+    Command, Connector, ConnectorStatus, Contract, NonPdMode, Pdo, PdoPage, PowerRole, Response,
+    Supply,
+};
 
 /// Default directory for the reports, one `<port>.json` per Type-C port.
 /// The NixOS module creates it as the service's `RuntimeDirectory`
@@ -56,12 +59,21 @@ pub enum PortPower {
     Disconnected,
     /// Connected without a USB-PD contract (default USB power, BC 1.2 or
     /// Type-C current).
-    NoPowerDelivery { role: PowerRole, mode: NonPdMode },
+    NoPowerDelivery {
+        role: PowerRole,
+        mode: NonPdMode,
+    },
     /// A USB-PD contract. `source_pdos` are the profiles of whichever side
     /// supplies the power: the partner when `role` is `sink`, this machine
     /// when it is `source`.
-    Contract { role: PowerRole, contract: Contract, source_pdos: Vec<Pdo> },
-    Error { message: String },
+    Contract {
+        role: PowerRole,
+        contract: Contract,
+        source_pdos: Vec<Pdo>,
+    },
+    Error {
+        message: String,
+    },
 }
 
 /// What sysfs says about a port, to check the firmware's answer against.
@@ -85,8 +97,12 @@ pub fn read_port_power<E: std::fmt::Display>(
 
     let status = run(Command::ConnectorStatus { connector })?.connector_status();
     let (role, supply) = match (status, sysfs) {
-        (ConnectorStatus::Disconnected, SysfsPort::Unplugged) => return Ok(PortPower::Disconnected),
-        (ConnectorStatus::Connected { role, supply }, SysfsPort::Plugged(sysfs_role)) if role == sysfs_role => {
+        (ConnectorStatus::Disconnected, SysfsPort::Unplugged) => {
+            return Ok(PortPower::Disconnected);
+        }
+        (ConnectorStatus::Connected { role, supply }, SysfsPort::Plugged(sysfs_role))
+            if role == sysfs_role =>
+        {
             (role, supply)
         }
         (other, _) => {
@@ -106,13 +122,22 @@ pub fn read_port_power<E: std::fmt::Display>(
     let mut raw_pdos = Vec::new();
     let mut page = Some(PdoPage::First);
     while let Some(current) = page {
-        let received = run(Command::SourcePdos { connector, owner, page: current })?.pdos();
+        let received = run(Command::SourcePdos {
+            connector,
+            owner,
+            page: current,
+        })?
+        .pdos();
         page = current.next(received.len());
         raw_pdos.extend(received);
     }
 
     let contract = ucsi::contract(&raw_pdos, rdo).map_err(|e| e.to_string())?;
-    Ok(PortPower::Contract { role, contract, source_pdos: raw_pdos.into_iter().map(Pdo::decode).collect() })
+    Ok(PortPower::Contract {
+        role,
+        contract,
+        source_pdos: raw_pdos.into_iter().map(Pdo::decode).collect(),
+    })
 }
 
 #[cfg(test)]
@@ -125,7 +150,6 @@ mod tests {
     const PDOS_1_TO_4: &str = "0x000641c20004b12c0002d12c2f81912c";
     const PDOS_5_TO_7: &str = "0x00000000000000000000000000000000";
     const STATUS_DISCONNECTED: &str = "0x00000000000000000000000000000000";
-
 
     /// A fake firmware that answers from a fixed table and records the
     /// commands it was sent.
@@ -148,11 +172,17 @@ mod tests {
     }
 
     fn status() -> Command {
-        Command::ConnectorStatus { connector: connector() }
+        Command::ConnectorStatus {
+            connector: connector(),
+        }
     }
 
     fn pdos(owner: PdoOwner, page: PdoPage) -> Command {
-        Command::SourcePdos { connector: connector(), owner, page }
+        Command::SourcePdos {
+            connector: connector(),
+            owner,
+            page,
+        }
     }
 
     #[test]
@@ -164,15 +194,32 @@ mod tests {
             (pdos(partner, PdoPage::Second), PDOS_5_TO_7),
         ];
         let mut sent = Vec::new();
-        let power = read_port_power(connector(), SysfsPort::Plugged(PowerRole::Sink), firmware(&mut sent, &answers)).unwrap();
-        let PortPower::Contract { role, contract, source_pdos } = power else {
+        let power = read_port_power(
+            connector(),
+            SysfsPort::Plugged(PowerRole::Sink),
+            firmware(&mut sent, &answers),
+        )
+        .unwrap();
+        let PortPower::Contract {
+            role,
+            contract,
+            source_pdos,
+        } = power
+        else {
             panic!("expected a contract, got {power:?}");
         };
         assert_eq!(role, PowerRole::Sink);
         assert_eq!(contract.power_mw(), 90_000);
         assert_eq!(contract.object_position, 4);
         assert_eq!(source_pdos.len(), 4);
-        assert_eq!(sent, vec![status(), pdos(partner, PdoPage::First), pdos(partner, PdoPage::Second)]);
+        assert_eq!(
+            sent,
+            vec![
+                status(),
+                pdos(partner, PdoPage::First),
+                pdos(partner, PdoPage::Second)
+            ]
+        );
     }
 
     #[test]
@@ -181,9 +228,16 @@ mod tests {
         // what a phone charging from the laptop would report.
         let rdo: u32 = (1 << 28) | (150 << 10) | 150;
         let first_word: u32 = (3 << 16) | (1 << 19) | (1 << 20);
-        let status_text = format!("0x{:016x}{:016x}", 0, (u64::from(rdo) << 32) | u64::from(first_word));
+        let status_text = format!(
+            "0x{:016x}{:016x}",
+            0,
+            (u64::from(rdo) << 32) | u64::from(first_word)
+        );
         let local_5v_3a = "0x0000000000000000000000002f81912c";
-        let answers = [(status(), status_text.as_str()), (pdos(PdoOwner::Local, PdoPage::First), local_5v_3a)];
+        let answers = [
+            (status(), status_text.as_str()),
+            (pdos(PdoOwner::Local, PdoPage::First), local_5v_3a),
+        ];
         let mut sent = Vec::new();
         let sysfs = SysfsPort::Plugged(PowerRole::Source);
         let power = read_port_power(connector(), sysfs, firmware(&mut sent, &answers)).unwrap();
@@ -200,7 +254,11 @@ mod tests {
     fn disconnected_port_sends_only_the_status_query() {
         let answers = [(status(), STATUS_DISCONNECTED)];
         let mut sent = Vec::new();
-        let power = read_port_power(connector(), SysfsPort::Unplugged, firmware(&mut sent, &answers));
+        let power = read_port_power(
+            connector(),
+            SysfsPort::Unplugged,
+            firmware(&mut sent, &answers),
+        );
         assert_eq!(power, Ok(PortPower::Disconnected));
         assert_eq!(sent, vec![status()]);
     }
@@ -209,7 +267,12 @@ mod tests {
     fn connected_disagreement_with_sysfs_is_an_error() {
         let answers = [(status(), STATUS_PD_SINK)];
         let mut sent = Vec::new();
-        let err = read_port_power(connector(), SysfsPort::Unplugged, firmware(&mut sent, &answers)).unwrap_err();
+        let err = read_port_power(
+            connector(),
+            SysfsPort::Unplugged,
+            firmware(&mut sent, &answers),
+        )
+        .unwrap_err();
         assert!(err.contains("mapped to the wrong connector"), "{err}");
     }
 
@@ -225,7 +288,14 @@ mod tests {
     #[test]
     fn transport_failure_is_an_error() {
         let mut sent = Vec::new();
-        assert!(read_port_power(connector(), SysfsPort::Plugged(PowerRole::Sink), firmware(&mut sent, &[])).is_err());
+        assert!(
+            read_port_power(
+                connector(),
+                SysfsPort::Plugged(PowerRole::Sink),
+                firmware(&mut sent, &[])
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -234,13 +304,22 @@ mod tests {
         let path = report_path(Path::new("/run/cablegram"), &port);
         assert_eq!(path, Path::new("/run/cablegram/port1.json"));
         assert_eq!(report_port(&path), Some(port));
-        assert_eq!(report_port(Path::new("/run/cablegram/port1.json.tmp")), None);
+        assert_eq!(
+            report_port(Path::new("/run/cablegram/port1.json.tmp")),
+            None
+        );
     }
 
     #[test]
     fn report_json_shape() {
-        assert_eq!(serde_json::to_string(&PortPower::Disconnected).unwrap(), r#"{"state":"disconnected"}"#);
-        let no_pd = PortPower::NoPowerDelivery { role: PowerRole::Source, mode: NonPdMode::TypeC1_5A };
+        assert_eq!(
+            serde_json::to_string(&PortPower::Disconnected).unwrap(),
+            r#"{"state":"disconnected"}"#
+        );
+        let no_pd = PortPower::NoPowerDelivery {
+            role: PowerRole::Source,
+            mode: NonPdMode::TypeC1_5A,
+        };
         let json = serde_json::to_string(&no_pd).unwrap();
         assert_eq!(serde_json::from_str::<PortPower>(&json).unwrap(), no_pd);
     }

@@ -55,6 +55,10 @@ pub struct Device {
     /// Negotiated link speed in kb/s (low-speed USB is 1.5 Mb/s). For USB4
     /// this is lanes × lane speed.
     pub link_kbps: u32,
+    /// The Type-C port the kernel links this device's root port to (the
+    /// `connector` link). `None` when the firmware gives no link, as on the
+    /// test laptop (docs/port-mapping.md).
+    pub linked_port: Option<PortName>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

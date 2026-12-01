@@ -28,7 +28,10 @@ impl FromStr for Side {
 pub enum SideError {
     /// A port with no usable side. The firmware's `physical_location` is
     /// often placeholder data (docs/DECISIONS.md), so the user is asked.
-    Unknown { port: PortName, firmware_says: Option<String> },
+    Unknown {
+        port: PortName,
+        firmware_says: Option<String>,
+    },
     /// A side was given for a port this machine doesn't have.
     NoSuchPort(PortName),
 }
@@ -36,9 +39,14 @@ pub enum SideError {
 impl fmt::Display for SideError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            SideError::Unknown { port: PortName(port), firmware_says } => {
+            SideError::Unknown {
+                port: PortName(port),
+                firmware_says,
+            } => {
                 match firmware_says {
-                    Some(value) => write!(f, "{port}: firmware gives horizontal_position {value:?}")?,
+                    Some(value) => {
+                        write!(f, "{port}: firmware gives horizontal_position {value:?}")?
+                    }
                     None => write!(f, "{port}: firmware gives no physical_location")?,
                 }
                 write!(f, "; pass --side {port}=left or --side {port}=right")
@@ -66,7 +74,10 @@ pub fn resolve_sides(
                 .get(port)
                 .copied()
                 .or_else(|| position.as_deref().and_then(|v| v.parse().ok()))
-                .ok_or_else(|| SideError::Unknown { port: port.clone(), firmware_says: position.clone() })?;
+                .ok_or_else(|| SideError::Unknown {
+                    port: port.clone(),
+                    firmware_says: position.clone(),
+                })?;
             Ok((port.clone(), side))
         })
         .collect()
@@ -81,7 +92,10 @@ mod tests {
     }
 
     fn firmware(entries: &[(&str, Option<&str>)]) -> BTreeMap<PortName, Option<String>> {
-        entries.iter().map(|(p, v)| (port(p), v.map(String::from))).collect()
+        entries
+            .iter()
+            .map(|(p, v)| (port(p), v.map(String::from)))
+            .collect()
     }
 
     #[test]
@@ -95,7 +109,8 @@ mod tests {
 
     #[test]
     fn center_without_override_is_an_error_naming_the_fix() {
-        let err = resolve_sides(&firmware(&[("port0", Some("center"))]), &BTreeMap::new()).unwrap_err();
+        let err =
+            resolve_sides(&firmware(&[("port0", Some("center"))]), &BTreeMap::new()).unwrap_err();
         assert_eq!(
             err.to_string(),
             "port0: firmware gives horizontal_position \"center\"; pass --side port0=left or --side port0=right"

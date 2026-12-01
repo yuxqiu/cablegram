@@ -2,7 +2,12 @@
 # charger's power profiles on firmware that hides them is the kernel's UCSI
 # debugfs interface (docs/DECISIONS.md).
 { self }:
-{ config, lib, pkgs, ... }:
+{
+  config,
+  lib,
+  pkgs,
+  ...
+}:
 let
   cfg = config.services.cablegram-powerd;
 in
@@ -53,7 +58,10 @@ in
         ProtectHome = true;
         PrivateTmp = true;
         NoNewPrivileges = true;
-        RestrictAddressFamilies = [ "AF_UNIX" "AF_NETLINK" ];
+        RestrictAddressFamilies = [
+          "AF_UNIX"
+          "AF_NETLINK"
+        ];
         IPAddressDeny = "any";
         LockPersonality = true;
         MemoryDenyWriteExecute = true;

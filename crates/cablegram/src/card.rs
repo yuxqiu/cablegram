@@ -45,12 +45,21 @@ const SLOW_STORAGE_KBPS: u32 = 1_000_000;
 /// (USB 2.0); 12 and 1.5 Mb/s are Full and Low Speed (USB 1.1)
 /// (drivers/usb/core/sysfs.c, `speed_show`).
 fn slow_link_name(kbps: u32) -> &'static str {
-    if kbps >= 480_000 { "USB 2.0" } else { "USB 1.1" }
+    if kbps >= 480_000 {
+        "USB 2.0"
+    } else {
+        "USB 1.1"
+    }
 }
 
 pub fn card(devices: &[&Device], power: PowerReport<'_>, phase: Phase) -> Card {
     let power = PowerState::new(power, phase);
-    let fastest = |kind| devices.iter().filter(|d| d.kind == kind).max_by_key(|d| d.link_kbps);
+    let fastest = |kind| {
+        devices
+            .iter()
+            .filter(|d| d.kind == kind)
+            .max_by_key(|d| d.link_kbps)
+    };
     let slowest_storage = devices
         .iter()
         .filter(|d| d.kind == DeviceKind::UsbStorage)
@@ -61,7 +70,11 @@ pub fn card(devices: &[&Device], power: PowerReport<'_>, phase: Phase) -> Card {
     // them. Then the fastest other USB device (CablePeek's "main" device).
     if let Some(drive) = slowest_storage {
         let slow = drive.link_kbps < SLOW_STORAGE_KBPS;
-        let version = if slow { format!(" · {}", slow_link_name(drive.link_kbps)) } else { String::new() };
+        let version = if slow {
+            format!(" · {}", slow_link_name(drive.link_kbps))
+        } else {
+            String::new()
+        };
         let detail = format!(
             "{}{} · 100 GB in about {}{}",
             drive.name,
@@ -70,7 +83,11 @@ pub fn card(devices: &[&Device], power: PowerReport<'_>, phase: Phase) -> Card {
             power.charging_suffix()
         );
         let tone = if slow { Tone::Warning } else { Tone::Good };
-        return Card { headline: link_speed(drive.link_kbps), lines: vec![detail], tone };
+        return Card {
+            headline: link_speed(drive.link_kbps),
+            lines: vec![detail],
+            tone,
+        };
     }
     if let Some(link) = fastest(DeviceKind::Usb4) {
         return Card {
@@ -91,10 +108,16 @@ pub fn card(devices: &[&Device], power: PowerReport<'_>, phase: Phase) -> Card {
 
 /// The port's power, reduced to what the card shows.
 enum PowerState {
-    Pd { role: PowerRole, power_mw: u32 },
+    Pd {
+        role: PowerRole,
+        power_mw: u32,
+    },
     /// No USB-PD contract. `power_mw` is the Type-C / BC 1.2 level at 5 V
     /// when the mode fixes one.
-    NoPd { role: PowerRole, power_mw: Option<u32> },
+    NoPd {
+        role: PowerRole,
+        power_mw: Option<u32>,
+    },
     Detecting,
     HelperNotRunning,
     /// The helper has nothing to show: no report yet, a stale one, or an
@@ -109,16 +132,21 @@ impl PowerState {
     /// change.
     fn new(report: PowerReport<'_>, phase: Phase) -> Self {
         match (report, phase) {
-            (PowerReport::Known(PortPower::Contract { role, contract, .. }), _) => {
-                PowerState::Pd { role: *role, power_mw: contract.power_mw() }
-            }
+            (PowerReport::Known(PortPower::Contract { role, contract, .. }), _) => PowerState::Pd {
+                role: *role,
+                power_mw: contract.power_mw(),
+            },
             (_, Phase::Detecting) => PowerState::Detecting,
             (PowerReport::HelperNotRunning, Phase::Settled) => PowerState::HelperNotRunning,
             (PowerReport::Known(PortPower::NoPowerDelivery { role, mode }), Phase::Settled) => {
-                PowerState::NoPd { role: *role, power_mw: five_volt_power_mw(*mode) }
+                PowerState::NoPd {
+                    role: *role,
+                    power_mw: five_volt_power_mw(*mode),
+                }
             }
             (
-                PowerReport::Missing | PowerReport::Known(PortPower::Disconnected | PortPower::Error { .. }),
+                PowerReport::Missing
+                | PowerReport::Known(PortPower::Disconnected | PortPower::Error { .. }),
                 Phase::Settled,
             ) => PowerState::NoReport,
         }
@@ -126,8 +154,14 @@ impl PowerState {
 
     fn charging_suffix(&self) -> String {
         match self {
-            PowerState::Pd { role: PowerRole::Sink, power_mw }
-            | PowerState::NoPd { role: PowerRole::Sink, power_mw: Some(power_mw) } => {
+            PowerState::Pd {
+                role: PowerRole::Sink,
+                power_mw,
+            }
+            | PowerState::NoPd {
+                role: PowerRole::Sink,
+                power_mw: Some(power_mw),
+            } => {
                 format!(" · charging at {}", watts(*power_mw))
             }
             _ => String::new(),
@@ -139,25 +173,47 @@ impl PowerState {
     fn into_card(self) -> Card {
         let five_volts = |power_mw: Option<u32>| power_mw.map_or_else(|| "5 V".into(), watts);
         let (headline, lines, tone) = match self {
-            PowerState::Pd { role: PowerRole::Sink, power_mw } => {
-                (watts(power_mw), vec!["USB-PD charger"], Tone::Good)
-            }
-            PowerState::Pd { role: PowerRole::Source, power_mw } => {
-                (watts(power_mw), vec!["Powering the device"], Tone::Good)
-            }
-            PowerState::NoPd { role: PowerRole::Sink, power_mw } => {
-                (five_volts(power_mw), vec!["Slow charger, no USB-PD"], Tone::Warning)
-            }
-            PowerState::NoPd { role: PowerRole::Source, power_mw } => {
-                (five_volts(power_mw), vec!["Powering the device, no USB-PD"], Tone::Neutral)
-            }
+            PowerState::Pd {
+                role: PowerRole::Sink,
+                power_mw,
+            } => (watts(power_mw), vec!["USB-PD charger"], Tone::Good),
+            PowerState::Pd {
+                role: PowerRole::Source,
+                power_mw,
+            } => (watts(power_mw), vec!["Powering the device"], Tone::Good),
+            PowerState::NoPd {
+                role: PowerRole::Sink,
+                power_mw,
+            } => (
+                five_volts(power_mw),
+                vec!["Slow charger, no USB-PD"],
+                Tone::Warning,
+            ),
+            PowerState::NoPd {
+                role: PowerRole::Source,
+                power_mw,
+            } => (
+                five_volts(power_mw),
+                vec!["Powering the device, no USB-PD"],
+                Tone::Neutral,
+            ),
             PowerState::Detecting => ("Detecting …".into(), vec![], Tone::Neutral),
-            PowerState::HelperNotRunning => {
-                ("No data".into(), vec!["Power data needs cablegram-powerd"], Tone::Neutral)
-            }
-            PowerState::NoReport => ("No data".into(), vec!["No data device detected"], Tone::Neutral),
+            PowerState::HelperNotRunning => (
+                "No data".into(),
+                vec!["Power data needs cablegram-powerd"],
+                Tone::Neutral,
+            ),
+            PowerState::NoReport => (
+                "No data".into(),
+                vec!["No data device detected"],
+                Tone::Neutral,
+            ),
         };
-        Card { headline, lines: lines.into_iter().map(String::from).collect(), tone }
+        Card {
+            headline,
+            lines: lines.into_iter().map(String::from).collect(),
+            tone,
+        }
     }
 }
 
@@ -224,12 +280,25 @@ mod tests {
     use ucsi::Contract;
 
     fn device(name: &str, kind: DeviceKind, link_mbps: u32) -> Device {
-        Device { name: name.into(), kind, link_kbps: link_mbps * 1000 }
+        Device {
+            name: name.into(),
+            kind,
+            link_kbps: link_mbps * 1000,
+            linked_port: None,
+        }
     }
 
     /// A contract at `voltage_mv` × `current_ma`.
     fn contract(role: PowerRole, voltage_mv: u32, current_ma: u32) -> PortPower {
-        PortPower::Contract { role, contract: Contract { object_position: 1, voltage_mv, current_ma }, source_pdos: Vec::new() }
+        PortPower::Contract {
+            role,
+            contract: Contract {
+                object_position: 1,
+                voltage_mv,
+                current_ma,
+            },
+            source_pdos: Vec::new(),
+        }
     }
 
     fn no_pd(role: PowerRole, mode: NonPdMode) -> PortPower {
@@ -237,15 +306,25 @@ mod tests {
     }
 
     fn text(c: &Card) -> (&str, Vec<&str>) {
-        (c.headline.as_str(), c.lines.iter().map(String::as_str).collect())
+        (
+            c.headline.as_str(),
+            c.lines.iter().map(String::as_str).collect(),
+        )
     }
 
     #[test]
     fn usb4_display_that_charges() {
         let display = device("Display 27", DeviceKind::Usb4, 40_000);
         let hub = device("Display Hub", DeviceKind::Usb, 10_000);
-        let c = card(&[&display, &hub], PowerReport::Known(&contract(PowerRole::Sink, 20_000, 4_500)), Phase::Settled);
-        assert_eq!(text(&c), ("40 Gb/s", vec!["Display 27 · USB4 · charging at 90 W"]));
+        let c = card(
+            &[&display, &hub],
+            PowerReport::Known(&contract(PowerRole::Sink, 20_000, 4_500)),
+            Phase::Settled,
+        );
+        assert_eq!(
+            text(&c),
+            ("40 Gb/s", vec!["Display 27 · USB4 · charging at 90 W"])
+        );
         assert_eq!(c.tone, Tone::Good);
     }
 
@@ -253,7 +332,10 @@ mod tests {
     fn fast_drive_shows_copy_time() {
         let drive = device("Pocket SSD", DeviceKind::UsbStorage, 10_000);
         let c = card(&[&drive], PowerReport::Missing, Phase::Settled);
-        assert_eq!(text(&c), ("10 Gb/s", vec!["Pocket SSD · 100 GB in about 2 min"]));
+        assert_eq!(
+            text(&c),
+            ("10 Gb/s", vec!["Pocket SSD · 100 GB in about 2 min"])
+        );
     }
 
     #[test]
@@ -262,7 +344,10 @@ mod tests {
         let c = card(&[&drive], PowerReport::Missing, Phase::Settled);
         assert_eq!(
             text(&c),
-            ("480 Mb/s", vec!["Backup Stick · USB 2.0 · 100 GB in about 42 min"])
+            (
+                "480 Mb/s",
+                vec!["Backup Stick · USB 2.0 · 100 GB in about 42 min"]
+            )
         );
         assert_eq!(c.tone, Tone::Warning);
     }
@@ -271,21 +356,33 @@ mod tests {
     fn full_speed_drive_is_usb_1_1() {
         let drive = device("Old Stick", DeviceKind::UsbStorage, 12);
         let c = card(&[&drive], PowerReport::Missing, Phase::Settled);
-        assert_eq!(text(&c), ("12 Mb/s", vec!["Old Stick · USB 1.1 · 100 GB in about 26.5 h"]));
+        assert_eq!(
+            text(&c),
+            (
+                "12 Mb/s",
+                vec!["Old Stick · USB 1.1 · 100 GB in about 26.5 h"]
+            )
+        );
     }
 
     #[test]
     fn storage_beats_a_faster_hub() {
         let hub = device("Hub", DeviceKind::Usb, 10_000);
         let drive = device("Stick", DeviceKind::UsbStorage, 5_000);
-        assert_eq!(card(&[&hub, &drive], PowerReport::Missing, Phase::Settled).headline, "5 Gb/s");
+        assert_eq!(
+            card(&[&hub, &drive], PowerReport::Missing, Phase::Settled).headline,
+            "5 Gb/s"
+        );
     }
 
     #[test]
     fn slowest_of_several_drives_is_the_headline() {
         let a = device("A", DeviceKind::UsbStorage, 5_000);
         let b = device("B", DeviceKind::UsbStorage, 480);
-        assert_eq!(card(&[&a, &b], PowerReport::Missing, Phase::Settled).headline, "480 Mb/s");
+        assert_eq!(
+            card(&[&a, &b], PowerReport::Missing, Phase::Settled).headline,
+            "480 Mb/s"
+        );
     }
 
     #[test]
@@ -298,26 +395,45 @@ mod tests {
 
     #[test]
     fn low_speed_device_shows_its_fraction() {
-        let keyboard = Device { name: "Keyboard".into(), kind: DeviceKind::Usb, link_kbps: 1_500 };
-        assert_eq!(card(&[&keyboard], PowerReport::Missing, Phase::Settled).headline, "1.5 Mb/s");
+        let keyboard = Device {
+            name: "Keyboard".into(),
+            kind: DeviceKind::Usb,
+            link_kbps: 1_500,
+            linked_port: None,
+        };
+        assert_eq!(
+            card(&[&keyboard], PowerReport::Missing, Phase::Settled).headline,
+            "1.5 Mb/s"
+        );
     }
 
     #[test]
     fn pd_contract_is_believed_while_detecting() {
-        let c = card(&[], PowerReport::Known(&contract(PowerRole::Sink, 20_000, 3_250)), Phase::Detecting);
+        let c = card(
+            &[],
+            PowerReport::Known(&contract(PowerRole::Sink, 20_000, 3_250)),
+            Phase::Detecting,
+        );
         assert_eq!(text(&c), ("65 W", vec!["USB-PD charger"]));
     }
 
     #[test]
     fn powering_a_phone_over_pd() {
-        let c = card(&[], PowerReport::Known(&contract(PowerRole::Source, 5_000, 1_500)), Phase::Settled);
+        let c = card(
+            &[],
+            PowerReport::Known(&contract(PowerRole::Source, 5_000, 1_500)),
+            Phase::Settled,
+        );
         assert_eq!(text(&c), ("7.5 W", vec!["Powering the device"]));
     }
 
     #[test]
     fn five_volt_level_waits_until_settled() {
         let report = no_pd(PowerRole::Sink, NonPdMode::TypeC3_0A);
-        assert_eq!(card(&[], PowerReport::Known(&report), Phase::Detecting).headline, "Detecting …");
+        assert_eq!(
+            card(&[], PowerReport::Known(&report), Phase::Detecting).headline,
+            "Detecting …"
+        );
         let settled = card(&[], PowerReport::Known(&report), Phase::Settled);
         assert_eq!(text(&settled), ("15 W", vec!["Slow charger, no USB-PD"]));
         assert_eq!(settled.tone, Tone::Warning);
@@ -325,7 +441,11 @@ mod tests {
 
     #[test]
     fn default_usb_power_has_no_wattage() {
-        let c = card(&[], PowerReport::Known(&no_pd(PowerRole::Sink, NonPdMode::Default)), Phase::Settled);
+        let c = card(
+            &[],
+            PowerReport::Known(&no_pd(PowerRole::Sink, NonPdMode::Default)),
+            Phase::Settled,
+        );
         assert_eq!(c.headline, "5 V");
     }
 
@@ -339,15 +459,29 @@ mod tests {
 
     #[test]
     fn missing_helper_is_named_once_settled() {
-        assert_eq!(card(&[], PowerReport::HelperNotRunning, Phase::Detecting).headline, "Detecting …");
+        assert_eq!(
+            card(&[], PowerReport::HelperNotRunning, Phase::Detecting).headline,
+            "Detecting …"
+        );
         let c = card(&[], PowerReport::HelperNotRunning, Phase::Settled);
-        assert_eq!(text(&c), ("No data", vec!["Power data needs cablegram-powerd"]));
+        assert_eq!(
+            text(&c),
+            ("No data", vec!["Power data needs cablegram-powerd"])
+        );
     }
 
     #[test]
     fn disconnected_or_failed_report_shows_no_data() {
-        for power in [PortPower::Disconnected, PortPower::Error { message: "x".into() }] {
-            assert_eq!(card(&[], PowerReport::Known(&power), Phase::Settled).headline, "No data");
+        for power in [
+            PortPower::Disconnected,
+            PortPower::Error {
+                message: "x".into(),
+            },
+        ] {
+            assert_eq!(
+                card(&[], PowerReport::Known(&power), Phase::Settled).headline,
+                "No data"
+            );
         }
     }
 

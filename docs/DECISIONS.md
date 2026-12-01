@@ -98,3 +98,19 @@ The rule compares a report's modification time with the popup's last reading tha
 - "cable-peek": too close to CablePeek for a separate project.
 - plugaboo, whatsupc, snoopc.
 - wattson: taken on crates.io.
+
+## 2026-12-01: Use the kernel's port links when present, and skip built-in ports
+
+Extends "A device belongs to the latest plug whose window covers its appearance".
+
+**What:**
+- A USB device whose root-hub port has a `connector` link belongs to that Type-C port, and so does everything behind it. So does a USB4 router whose host adapter's `usb4_portN/connector` link exists. Plug timing applies only to devices without such a link.
+- Devices on root-hub ports with `connect_type` "hardwired" or "not used" are left out of every card.
+
+**Why:** The kernel link is exact when the firmware provides it, and no Linux tool does better (docs/port-mapping.md). Devices on ports the firmware marks built-in, such as a camera re-enumerating after resume, aren't behind a USB-C port. This is only as accurate as the firmware's `_UPC` data: a port marked "hardwired" by mistake would hide what's plugged into it.
+
+**Rejected, for now:**
+- Learning each Type-C port's root-hub port and saving it per machine: it adds state to store and get wrong after firmware updates. Simultaneous plugs haven't been a problem in practice.
+- Matching the partner's PD identity: the test laptop's firmware gives none, and a dock's PD vendor often differs from its hub's.
+
+**Limits:** On firmware without the link (the test laptop), simultaneous plugs can still be mixed up. A USB-A port that isn't marked built-in can't be told apart from a USB-C one. Devices added behind a dock later get no card.

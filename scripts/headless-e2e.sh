@@ -7,13 +7,13 @@
 # hide delay. Exits non-zero on the first failed check. Screenshots are left
 # in $OUT for inspection.
 #
-# Run from the repo root inside `nix-shell`; it fetches sway, grim and
-# Pillow itself.
+# Run from the repo root. It re-runs itself inside `nix develop`, whose
+# shell has sway, grim, bc and Python with Pillow.
 set -euo pipefail
 
-if [[ "${CABLE_E2E_IN_NIX:-}" != 1 ]]; then
-  export CABLE_E2E_IN_NIX=1
-  exec nix-shell -p sway grim swaybg bc 'python3.withPackages (ps: [ ps.pillow ])' --run "$(printf '%q ' "$0" "$@")"
+if [[ "${CABLEGRAM_E2E_IN_NIX:-}" != 1 ]]; then
+  export CABLEGRAM_E2E_IN_NIX=1
+  exec nix develop --command "$0" "$@"
 fi
 
 BIN=${BIN:-target/debug/cablegram}

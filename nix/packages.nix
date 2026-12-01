@@ -5,15 +5,31 @@ let
   lib = pkgs.lib;
   src = lib.fileset.toSource {
     root = ../.;
-    fileset = lib.fileset.unions [ ../Cargo.toml ../Cargo.lock ../crates ];
+    fileset = lib.fileset.unions [
+      ../Cargo.toml
+      ../Cargo.lock
+      ../crates
+    ];
   };
-  workspaceCrate = { pname, description, nativeBuildInputs ? [ ], buildInputs }:
+  workspaceCrate =
+    {
+      pname,
+      description,
+      nativeBuildInputs ? [ ],
+      buildInputs,
+    }:
     pkgs.rustPlatform.buildRustPackage {
       inherit pname src buildInputs;
-      version = "0.1.0";
+      version = (lib.importTOML ../Cargo.toml).workspace.package.version;
       cargoLock.lockFile = ../Cargo.lock;
-      cargoBuildFlags = [ "-p" pname ];
-      cargoTestFlags = [ "-p" pname ];
+      cargoBuildFlags = [
+        "-p"
+        pname
+      ];
+      cargoTestFlags = [
+        "-p"
+        pname
+      ];
       nativeBuildInputs = [ pkgs.pkg-config ] ++ nativeBuildInputs;
       meta = {
         inherit description;
@@ -33,6 +49,10 @@ in
     pname = "cablegram";
     description = "Layer-shell card at the screen edge showing USB-C link speed and charging power on plug";
     nativeBuildInputs = [ pkgs.wrapGAppsHook4 ];
-    buildInputs = [ pkgs.systemd pkgs.gtk4 pkgs.gtk4-layer-shell ];
+    buildInputs = [
+      pkgs.systemd
+      pkgs.gtk4
+      pkgs.gtk4-layer-shell
+    ];
   };
 }

@@ -14,7 +14,7 @@ Checked 2026-11-30 on a laptop with two USB-C ports and the UCSI Type-C driver b
 | Charger power profiles | Not through sysfs; yes through root debugfs | `pd2` has no `source-capabilities`; debugfs `GET_PDOS` returns them |
 | Cable e-marker (W, speed) | No | No `port1-cable` in sysfs. Debugfs `GET_CABLE_PROPERTY` answers, but with values that can't be right (see below) |
 | Partner PD identity | No | `port1-partner` has no `identity` |
-| Which port a USB/USB4 device is on | No | 0 `usbN-portM/connector` symlinks; usb4_port has no connector link either (usbeehive's `thunderbolt.rs` notes the kernel doesn't provide this link) |
+| Which port a USB/USB4 device is on | No | No `usbN-portM/connector` or `usb4_portN/connector` links: the kernel creates them only when the firmware's data matches, and on this laptop it doesn't (docs/port-mapping.md) |
 | SD bus mode | Not checked | |
 
 ## Why charging watts read 0 V
@@ -78,7 +78,7 @@ With kernel lockdown on, debugfs refuses files that have any mode bit beyond rea
 | Plug | Cards shown | What happened |
 |---|---|---|
 | 1st: the monitor misbehaved (its own fault) | Detecting … → 4.5 W · Powering the device → 90 W · USB-PD charger | The monitor first drew power from the laptop, then charged it, but no USB4 data link came up, so the card correctly showed power only. The helper logged one connector mismatch while the roles swapped; the next refresh cleared it. |
-| 2nd: working | Detecting … → 40 Gb/s · USB4 · (monitor name) · charging at 90 W | Correct. |
+| 2nd: working | Detecting … → 40 Gb/s · USB4 · (monitor name) · charging at 90 W, in the card wording at the time | Correct. |
 
 ## What sysfs says about a USB device's version
 

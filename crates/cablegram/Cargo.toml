@@ -1,6 +1,6 @@
 [package]
 name = "cablegram"
-version = "0.1.0"
+version.workspace = true
 edition.workspace = true
 license.workspace = true
 description = "Shows a card at the screen edge when something is plugged into a USB-C port: link speed, device, charging power"

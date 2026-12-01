@@ -1,6 +1,6 @@
 # Handoff
 
-Last updated: 2026-12-01 06:00 UTC
+Last updated: 2026-12-01 08:00 UTC
 
 ## Current state
 
@@ -9,8 +9,10 @@ Last updated: 2026-12-01 06:00 UTC
   - `crates/cablegram-powerd`: root helper. Its lib holds the rules shared with the popup: `PortName`, `is_plugged`, report naming and atomic writing, `PortPower`.
   - `crates/cablegram`: card, tracker, placement (pure); sysfs_source (I/O); ui (GTK layer-shell); main (wiring).
 - **Flake.** Packages, a dev shell, `nixosModules.default` (hardened `cablegram-powerd.service`) and `homeManagerModules.default` (`services.cablegram` with `sides`). `nix flake check` passes; it builds both packages with their tests and asserts on the generated units.
+- **CI.** `.github/workflows/ci.yml` runs `nix flake check` on x86_64 and aarch64; it now includes Clippy and rustdoc (warnings denied) and rustfmt. `release.yml` builds both binaries for published releases.
+- **Private notes.** `private/` is git-ignored and holds machine-specific findings (the ACPI analysis).
 - **Tests.**
-  - 68 Cargo tests pass (the rest belonged to the deleted `cable-probe`). The fixture integration suite passed 40 of 40 release runs after the timing fix.
+  - 73 Cargo tests pass. The fixture integration suite passed 40 of 40 release runs after the timing fix.
   - `scripts/headless-e2e.sh` passes 14 checks, on both the dev build and the Nix build: startup refusal, card text on each edge, the slide-in animation, still visible at 3.5 s, gone after 4 s plus the fade, removed on unplug in under a second, two cards stacking.
   - The fixture and slide-in checks were each shown to fail on a deliberately broken build.
 - **Thermos.** Two rounds, two reviewers each. All findings applied. Decisions are in `docs/DECISIONS.md`.
@@ -19,9 +21,9 @@ Last updated: 2026-12-01 06:00 UTC
 
 ## Next actions
 
-1. The user moves the project directory from `cable` to `cablegram`.
-2. User: enable `services.cablegram-powerd` (NixOS) and `services.cablegram` (Home Manager) once, and check both services on a real boot.
-3. Plug a USB stick and a phone. Optionally run `udevadm monitor --kernel --subsystem-match=typec --subsystem-match=usb` to measure the gap behind `PLUG_LOOKBACK`.
+1. User: commit, push to `github:yuxqiu/cablegram`, and watch the first CI run. The release workflow's Ubuntu package names (`libgtk4-layer-shell-dev` on 24.04) are untested until a release is published.
+2. User: enable the NixOS and Home Manager modules once on a real boot.
+3. Optional: confirm the port-mapping cause with kernel dynamic debug (`private/port-mapping-laptop.md`).
 
 ## Blockers
 

@@ -50,17 +50,15 @@ sudo ./target/release/cablegram-powerd &    # optional: charging power
 
 Linux usually knows the charging current but not the voltage, so it can't show
 watts. `cablegram-powerd` asks the USB-C firmware directly, which needs root.
-It only sends read-only queries and writes the results to `/run/cablegram`.
-Without it, cablegram still shows link speeds. It doesn't work under kernel
-lockdown. [docs/hardware-findings.md](docs/hardware-findings.md) explains why
-the helper is needed.
+It only reads, never changes anything. Without it, cablegram still shows link
+speeds. It doesn't work under kernel lockdown.
 
 ## Limitations
 
 - No cable ratings: Linux rarely gets the cable's chip data.
-- Linux doesn't record which USB device is behind which USB-C port, so a card
-  lists the devices that appear around the time of the plug. Two plugs at the
-  same moment can mix them up.
+- On some laptops, plugging into two ports at the same moment can show a
+  device on the wrong card.
+- Nothing appears for a device plugged into a dock or monitor later.
 - Tested on one laptop so far. Reports from other hardware are welcome.
 
 ## Development
@@ -70,8 +68,6 @@ nix develop
 cargo test
 scripts/headless-e2e.sh    # runs the real app in a headless compositor
 ```
-
-See [docs/RUNBOOK.md](docs/RUNBOOK.md) for the test layers and debugging.
 
 ## Thanks
 

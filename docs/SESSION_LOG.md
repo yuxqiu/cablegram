@@ -66,3 +66,23 @@
 - Renamed the project to cablegram: the crates, the binaries, `/run/cablegram`, the layer namespace, the Nix options and the README. All checks pass under the new names.
 - First real-plug run by the user: the cards matched what happened on both plugs. The first plug was a monitor fault, not a cablegram bug. Recorded in `docs/hardware-findings.md`.
 - The user is moving the project directory from `cable` to `cablegram`.
+
+## 2026-12-01 08:00 UTC
+
+- Researched mapping USB-C ports to devices (`docs/port-mapping.md`). The ACPI dump points to a USB4 port-number mismatch that blocks the kernel's link on the test laptop; the details are in the git-ignored `private/`.
+- cablegram now uses the kernel's `connector` links when present and skips built-in USB ports.
+- The README and the card wording were refined, the screenshot regenerated, and the project formatted with rustfmt.
+- Added CI (`nix flake check`, with clippy, doc and fmt checks) and a release workflow, modelled on headup.
+
+## 2026-12-01 09:30 UTC
+
+- Third thermos round on the staged changes. Fixed:
+  - The release job, which depended on a package Ubuntu 24.04 doesn't have. It now builds gtk4-layer-shell 1.3.0 from source.
+  - Root-port detection now uses usbeehive's `port` view and a `ConnectType` enum, replacing a hand-built path rule.
+  - `device_owners` is split into its two rules.
+  - The USB4 link lookup moved to the call site.
+  - The version lives in one place, `[workspace.package]`.
+  - Doc drift and the broken RUNBOOK table.
+  - Nix files are formatted with nixfmt, with a check.
+- Removed `shell.nix`. The dev shell is in `flake.nix` and includes the e2e tools; `scripts/headless-e2e.sh` runs inside `nix develop`.
+- All checks pass: 74 tests, `nix flake check`, the e2e script and actionlint.

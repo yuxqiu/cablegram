@@ -1,9 +1,19 @@
 # Runs cablegram in the user's graphical session.
 { self }:
-{ config, lib, pkgs, ... }:
+{
+  config,
+  lib,
+  pkgs,
+  ...
+}:
 let
   cfg = config.services.cablegram;
-  sideArgs = lib.concatLists (lib.mapAttrsToList (port: side: [ "--side" "${port}=${side}" ]) cfg.sides);
+  sideArgs = lib.concatLists (
+    lib.mapAttrsToList (port: side: [
+      "--side"
+      "${port}=${side}"
+    ]) cfg.sides
+  );
 in
 {
   options.services.cablegram = {
@@ -15,9 +25,17 @@ in
       description = "The cablegram package.";
     };
     sides = lib.mkOption {
-      type = lib.types.attrsOf (lib.types.enum [ "left" "right" ]);
+      type = lib.types.attrsOf (
+        lib.types.enum [
+          "left"
+          "right"
+        ]
+      );
       default = { };
-      example = { port0 = "left"; port1 = "left"; };
+      example = {
+        port0 = "left";
+        port1 = "left";
+      };
       description = ''
         Screen edge for each Type-C port's card, by its /sys/class/typec name.
         Overrides the firmware's physical_location, which is often placeholder

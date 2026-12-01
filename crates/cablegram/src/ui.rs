@@ -77,14 +77,24 @@ impl Overlay {
             &provider,
             gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
         );
-        let edges = [Side::Left, Side::Right].map(|side| (side, EdgeWindow::new(side))).into();
-        Overlay { sides, edges, cards: BTreeMap::new(), reported_unplaced: BTreeSet::new() }
+        let edges = [Side::Left, Side::Right]
+            .map(|side| (side, EdgeWindow::new(side)))
+            .into();
+        Overlay {
+            sides,
+            edges,
+            cards: BTreeMap::new(),
+            reported_unplaced: BTreeSet::new(),
+        }
     }
 
     pub fn show(&mut self, port: &PortName, card: &Card) {
         let Some(&side) = self.sides.get(port) else {
             if self.reported_unplaced.insert(port.clone()) {
-                eprintln!("cablegram: {} appeared after startup and has no side; restart to show it", port.0);
+                eprintln!(
+                    "cablegram: {} appeared after startup and has no side; restart to show it",
+                    port.0
+                );
             }
             return;
         };
@@ -99,7 +109,8 @@ impl Overlay {
                 .rev()
                 .find(|(_, w)| w.side == side)
                 .map(|(_, w)| w.revealer.clone());
-            edge.column.insert_child_after(&widget.revealer, previous.as_ref());
+            edge.column
+                .insert_child_after(&widget.revealer, previous.as_ref());
             hide_window_when_column_empties(&widget.revealer, edge);
             self.cards.insert(port.clone(), widget);
         }
@@ -111,7 +122,9 @@ impl Overlay {
 
     pub fn hide(&mut self, port: &PortName) {
         if let Some(widget) = self.cards.get(port) {
-            widget.revealer.set_transition_type(gtk::RevealerTransitionType::Crossfade);
+            widget
+                .revealer
+                .set_transition_type(gtk::RevealerTransitionType::Crossfade);
             widget.revealer.set_transition_duration(FADE_OUT_MS);
             widget.revealer.set_reveal_child(false);
         }
@@ -154,7 +167,10 @@ fn hide_window_when_column_empties(revealer: &gtk::Revealer, edge: &EdgeWindow) 
     revealer.connect_child_revealed_notify(move |_| {
         let mut child = column.first_child();
         while let Some(widget) = child {
-            if widget.downcast_ref::<gtk::Revealer>().is_some_and(|r| r.reveals_child()) {
+            if widget
+                .downcast_ref::<gtk::Revealer>()
+                .is_some_and(|r| r.reveals_child())
+            {
                 return;
             }
             child = widget.next_sibling();
@@ -165,17 +181,29 @@ fn hide_window_when_column_empties(revealer: &gtk::Revealer, edge: &EdgeWindow) 
 
 impl CardWidget {
     fn new(side: Side) -> Self {
-        let headline = gtk::Label::builder().xalign(0.0).css_classes(["headline"]).build();
+        let headline = gtk::Label::builder()
+            .xalign(0.0)
+            .css_classes(["headline"])
+            .build();
         let lines = gtk::Box::new(gtk::Orientation::Vertical, 1);
         let text = gtk::Box::new(gtk::Orientation::Vertical, 2);
         text.append(&headline);
         text.append(&lines);
-        let marker = gtk::Box::builder().css_classes(["marker"]).valign(gtk::Align::Center).build();
+        let marker = gtk::Box::builder()
+            .css_classes(["marker"])
+            .valign(gtk::Align::Center)
+            .build();
         let frame = gtk::Box::new(gtk::Orientation::Horizontal, MARKER_GAP);
         frame.append(&marker);
         frame.append(&text);
         let revealer = gtk::Revealer::builder().child(&frame).build();
-        CardWidget { side, revealer, frame, headline, lines }
+        CardWidget {
+            side,
+            revealer,
+            frame,
+            headline,
+            lines,
+        }
     }
 
     fn update(&self, card: &Card) {
@@ -184,7 +212,11 @@ impl CardWidget {
             self.lines.remove(&old);
         }
         for line in &card.lines {
-            let label = gtk::Label::builder().label(line).xalign(0.0).css_classes(["line"]).build();
+            let label = gtk::Label::builder()
+                .label(line)
+                .xalign(0.0)
+                .css_classes(["line"])
+                .build();
             self.lines.append(&label);
         }
         let tone = match card.tone {
