@@ -30,23 +30,30 @@ let
 
   # Home Manager isn't an input; its `systemd.user.services` option is
   # stubbed so the module's own logic is what gets checked.
-  home = lib.evalModules {
-    specialArgs = { inherit pkgs; };
-    modules = [
-      self.homeManagerModules.default
-      { options.systemd.user.services = lib.mkOption { type = lib.types.attrsOf lib.types.anything; }; }
-      {
-        services.cablegram = {
-          enable = true;
-          sides = {
-            port0 = "right";
-            port1 = "left";
-          };
-        };
-      }
-    ];
+  popupService =
+    settings:
+    (lib.evalModules {
+      specialArgs = { inherit pkgs; };
+      modules = [
+        self.homeManagerModules.default
+        { options.systemd.user.services = lib.mkOption { type = lib.types.attrsOf lib.types.anything; }; }
+        {
+          services.cablegram = {
+            enable = true;
+          }
+          // settings;
+        }
+      ];
+    }).config.systemd.user.services.cablegram;
+  sides = {
+    port0 = "right";
+    port1 = "left";
   };
-  popupService = home.config.systemd.user.services.cablegram;
+  plainService = popupService { inherit sides; };
+  blurredService = popupService {
+    inherit sides;
+    blur = true;
+  };
 
   # Workspace-wide checks reuse the cablegram package's sources, vendored
   # crates and build inputs, and replace its build with one command.
@@ -105,16 +112,22 @@ in
 
   home-manager-module =
     let
-      expected = lib.escapeShellArgs [
-        (lib.getExe self.packages.${system}.cablegram)
-        "--side"
-        "port0=right"
-        "--side"
-        "port1=left"
-      ];
+      expected =
+        extra:
+        lib.escapeShellArgs (
+          [
+            (lib.getExe self.packages.${system}.cablegram)
+            "--side"
+            "port0=right"
+            "--side"
+            "port1=left"
+          ]
+          ++ extra
+        );
     in
-    assert popupService.Service.ExecStart == expected;
-    assert popupService.Install.WantedBy == [ "graphical-session.target" ];
-    assert popupService.Service.RestartPreventExitStatus == 2;
+    assert plainService.Service.ExecStart == expected [ ];
+    assert blurredService.Service.ExecStart == expected [ "--blur" ];
+    assert plainService.Install.WantedBy == [ "graphical-session.target" ];
+    assert plainService.Service.RestartPreventExitStatus == 2;
     pkgs.runCommand "cablegram-home-manager-module" { } "touch $out";
 }

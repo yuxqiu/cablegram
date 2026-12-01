@@ -240,3 +240,54 @@ Corrects "Cards show facts the headline doesn't…", whose premise was wrong.
 **Why:** The user chose the wording. The figure is the contract (the source's voltage times the current the laptop requested), not a measured draw: with a full battery the laptop may take far less. No measured value is available from UCSI firmware without the PDO-details feature (docs/hardware-findings.md).
 
 **Rejected:** "Charging up to 90 W" and "90 W contract": more exact, but the user preferred the plain wording.
+
+## 2026-12-01: Only present ACPI children count toward a connector's number
+
+Corrects "Find a port's UCSI connector by its position among the UCSI device's children", which cited the wrong kernel walker.
+
+**What:** Before numbering the UCSI device's ACPI children, the helper drops those the kernel doesn't count as present: a child whose sysfs `status` (its `_STA`, in decimal) has neither the present bit (0) nor the functional bit (3). A child without `status` has no `_STA` and counts as present.
+
+**Why:** For ACPI nodes, `device_for_each_child_node` walks `acpi_get_next_present_subnode` (the ACPI fwnode ops' `get_next_child_node`, drivers/acpi/property.c, v6.18), which skips children that `acpi_device_is_present` rejects (`present || functional`, drivers/acpi/scan.c). The earlier entry cited `acpi_get_next_subnode`, the inner walker, which doesn't skip them. With a disabled connector node among the children, the old count would have shifted every later connector and shown another port's wattage. Found by the blur worktree's review. The test laptop's connector nodes have no `_STA`, so its mapping is unchanged.
+
+## 2026-12-01: Blur comes from GTK's CSS backdrop filter, after cablegram checks the compositor can blur
+
+**What:** `--blur` (Home Manager: `services.cablegram.blur`, off by default) gives the cards `backdrop-filter: blur(10px)` and a lighter fill (0.8 instead of 0.86: the user asked for 0.8 or more, so a card stays readable over a busy background for anyone who just turns blur on). GTK 4.24 turns that filter into an `ext-background-effect-v1` blur region shaped like the card, rounded corners included, and the compositor blurs behind it. Before asking, cablegram checks the chain: GTK is 4.24 or newer, `GDK_WAYLAND_DISABLE` doesn't name the protocol, and the compositor offers `ext_background_effect_manager_v1` with the `blur` capability (asked on a second Wayland connection, since GTK doesn't expose the capabilities it receives). If a link is missing, it logs which one and draws plain cards. The pure rules are `backdrop::check_gtk` (checked first, with no connection) and `backdrop::check_compositor`; the probe is `view/blur_probe.rs`.
+
+**Why:**
+- `ext-background-effect-v1` is in wayland-protocols staging since May 2025. niri 26.04, Hyprland 0.56 (0.57.2 checked), KWin 6.7 and COSMIC implement it; Sway 1.11, river, labwc and Wayfire don't (wayland.app compositor table; Hyprland 0.56 release notes; niri 26.04 release notes).
+- GTK 4.24 creates an `ext_background_effect_surface_v1` for every surface it makes (`gdk/wayland/gdksurface-wayland.c`, `get_background_effect` on surface creation). A second one for the same surface is the protocol error `background_effect_exists`, so cablegram can't bind the protocol on GTK's surfaces itself; CSS is the only way in.
+- GTK only passes a blur to the compositor when the blur node's radius is at least 20 (`BACKGROUND_BLUR_THRESHOLD`, `gsk/gskblurutils.c`), and a CSS `blur(σ)` becomes a node of radius 2σ (`gtk/gtkcssfiltervalue.c`). Checked in nested niri: `blur(9px)` sends no region, `blur(10px)` sends a rounded one.
+- GTK sends no sign when the compositor can't blur: no global, capabilities without `blur` (KWin drops it while its Blur effect is off), or the protocol disabled by `GDK_WAYLAND_DISABLE` (Omarchy issue #15793 suggests setting it globally on Hyprland, so that Hyprland's own blur rules apply instead). Without the check, `--blur` would quietly draw a lighter, harder-to-read card.
+- The lighter fill only makes sense over a blur, so a plain card keeps the opaque one.
+- CablePeek's cards are blurred too (`.ultraThinMaterial`, or `.glassEffect` on macOS 26; `Sources/App.swift`).
+
+**Limits:** The check runs once at startup; turning the compositor's blur off later leaves the lighter fill over an unblurred background until cablegram restarts. The headless e2e test checks the protocol requests in nested niri, not the blurred pixels. The probe connects through `WAYLAND_DISPLAY`; a popup started with only `WAYLAND_SOCKET` (which GTK's connection consumes) logs that it can't reach the compositor and draws plain cards. The Home Manager service always has `WAYLAND_DISPLAY`.
+
+**Rejected:**
+- *Binding `ext-background-effect-v1` or KDE's `org_kde_kwin_blur` on GTK's `wl_surface` ourselves.* The first collides with GTK 4.24's own object; the second only helps KWin before 6.7, which has no `ext-background-effect-v1` (KWin 6.7 reportedly dropped `org_kde_kwin_blur` [unverified]).
+- *Compositor rules keyed on the `cablegram` namespace* (Hyprland `layerrule`, SwayFX `layer_effects`, niri `layer-rule` with `background-effect`). They live in the compositor's config, which the Home Manager module doesn't own, and they blur the whole layer surface, including the gaps between stacked cards and outside the rounded corners (niri 26.04 release notes).
+- *Exiting when blur is unavailable.* Blur is cosmetic; the cards still work without it.
+
+## 2026-12-01: The card's headline is the link at the plug
+
+Replaces the storage-first rule from CablePeek (the slowest drive headed the card).
+
+**What:** The headline is the device at the plug: the USB4 router if the port has one, else the fastest USB device on a root-hub port (a stick, or a dock's hub), else the fastest USB device. Its line names it with its link facts. A drive behind it gets a line of its own, in orange, only when it holds a medium (a block device under it has a size above 0) and runs below 1 Gb/s; the slowest such drive is named. Power keeps its own line.
+
+**Why:** The user asked for a more reasonable rule. Under storage first, a dock's empty SD card reader headed the card at 480 Mb/s in orange: a fixed part of the dock with no data on it, which limits nothing. The card answers "what did this plug get me": the link the cable and port negotiated, and anything slowing down what the user is actually using. A stick on its own is still the device at the plug, so its card doesn't change. The headline no longer depends on attributing devices deep inside a dock, the guess most prone to error (docs/port-mapping.md).
+
+**Rejected:** Keeping storage first but skipping empty readers: a fast drive behind a slower dock would still head the card with a speed the plug doesn't have.
+
+## 2026-12-01: A report stores the RDO and works the contract out on read
+
+**What:** A contract report holds `{"rdo": …, "source_pdos": […]}`. `ucsi::PdContract` is built only from those two through `Contract::negotiated`, so reading a report works the contract out again and refuses one whose RDO doesn't select one of its PDOs.
+
+**Why:** The report used to carry the contract's fields next to the PDOs with nothing tying them together; even test fixtures described a 20 V contract on a 5 V-only charger. Now the rule "the RDO selects a PDO" has one home, and every reader goes through it, as the PDO-order check already did. Both binaries ship together, so the format has no version (cablegram-report).
+
+## 2026-12-01: The popup crate is laid out as model, input, view
+
+**What:** `crates/cablegram/src` has `model/` (the observation types and the pure rules: `card`, `tracker`, `placement`, `backdrop`), `input/` (reads sysfs and the helper's reports into an observation; `Source`), `view/` (the GTK overlay and the blur probe, in the binary only) and `main.rs`, the controller that wires them: events in, the model decides, the view draws.
+
+**Why:** The user asked for the code that drives the UI to be separate from the UI itself, and chose the MVC names. Data flows one way, input to model to view, and the folder names say which layer a file belongs to: `model/` is what the unit tests cover, `input/` what the fixture tests drive, and `view/` the only code that touches GTK or Wayland.
+
+**Rejected:** `rules/` or `decide/` for the model: the user preferred the conventional MVC name, which also lets the observation types live with the rules over them.

@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# End-to-end check of the cablegram binary in a headless sway session.
+# End-to-end check of the cablegram binary in a headless sway session, and
+# in niri nested inside it for blur.
 #
 # Drives the real binary against a fixture sysfs tree and report directory,
 # "plugs" devices by editing them, and checks screenshots: a card must be
@@ -8,7 +9,7 @@
 # in $OUT for inspection.
 #
 # Run from the repo root. It re-runs itself inside `nix develop`, whose
-# shell has sway, grim, bc and Python with Pillow.
+# shell has sway, niri, grim, bc and Python with Pillow.
 set -euo pipefail
 
 if [[ "${CABLEGRAM_E2E_IN_NIX:-}" != 1 ]]; then
@@ -20,7 +21,9 @@ fi
 # never passes for it.
 if [[ -z "${BIN:-}" ]]; then
   cargo build --quiet --package cablegram
-  BIN=target/debug/cablegram
+  # Wherever cargo put it: CARGO_TARGET_DIR or a cargo config can move it.
+  BIN=$(cargo metadata --format-version 1 --no-deps |
+    python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')/debug/cablegram
 fi
 WORK=${WORK:-$(mktemp -d)}
 OUT=${OUT:-$WORK/shots}
@@ -36,6 +39,7 @@ export XDG_RUNTIME_DIR
 
 cleanup() {
   [[ -n "${POPUP_PID:-}" ]] && kill "$POPUP_PID" 2>/dev/null || true
+  [[ -n "${NIRI_PID:-}" ]] && kill "$NIRI_PID" 2>/dev/null || true
   [[ -n "${SWAY_PID:-}" ]] && kill "$SWAY_PID" 2>/dev/null || true
   wait 2>/dev/null || true
   rm -rf "$XDG_RUNTIME_DIR"
@@ -112,13 +116,14 @@ expect_none() { # shot side
 
 # --- run -------------------------------------------------------------------
 # Timing, from the popup's constants:
-# - A card is logged when shown, then slides in over 300 ms (ui.rs
-#   SLIDE_IN_MS). SETTLE_FRAME adds 50 ms, three frames of the headless
+# - A card is logged when shown, then slides in over 300 ms
+#   (crates/cablegram/src/view/mod.rs SLIDE_IN_MS). SETTLE_FRAME adds 50 ms, three frames of the headless
 #   output's 60 Hz, for the last frame to reach the screenshot.
-# - It hides 4 s after it was shown (tracker.rs VISIBLE_FOR), then fades
-#   over 350 ms (FADE_OUT_MS).
+# - It hides 4 s after it was shown (crates/cablegram/src/model/tracker.rs
+#   VISIBLE_FOR), then fades over 350 ms (view/mod.rs FADE_OUT_MS).
 # - A device first read up to 1 s before a plug counts as that plug's
-#   (tracker.rs PLUG_LOOKBACK), so plugs meant as separate are that far apart.
+#   (model/tracker.rs PLUG_LOOKBACK), so plugs meant as separate are that far
+#   apart.
 # - Waits for the popup's log poll every 10 ms (well under the 300 ms
 #   slide, so the halfway-in check samples early enough), up to WAIT_LIMIT: a bound
 #   for a refresh (100 ms debounce plus a sysfs read), not a timing claim.
@@ -183,8 +188,7 @@ plug_display() { # on port1
   attr "$SYSFS/bus/thunderbolt/devices/0-0/usb4_port1" link usb4
   usb_device 2-3 "Display Hub" 09 09 10000
   report port1 '{"state":"contract","role":"sink",
-    "contract":{"object_position":2,"voltage_mv":20000,"current_ma":4500},
-    "source_pdos":[{"type":"fixed","voltage_mv":5000,"max_current_ma":3000},{"type":"fixed","voltage_mv":20000,"max_current_ma":4500}]}'
+    "contract":{"rdo":537332162,"source_pdos":[{"type":"fixed","voltage_mv":5000,"max_current_ma":3000},{"type":"fixed","voltage_mv":20000,"max_current_ma":4500}]}}'
 }
 unplug_display() {
   rm -r "$SYSFS/class/typec/port1-partner" "$SYSFS/bus/thunderbolt/devices/0-1" "$SYSFS/bus/usb/devices/2-3"
@@ -292,9 +296,71 @@ after=$(bottom after-fade left)
 (( after >= lone - 2 && after <= lone + 2 )) || fail "after-fade: card bottom at row $after, a lone card's at $lone"
 echo "ok: a card shown after another faded sits at the bottom edge (row $after, lone card $lone)"
 alive
+stop_popup
+unplug_display
+unplug_stick
 
-# 7. A port that appears after startup has no side yet: the popup exits with
+# 7. Blur. Sway has no ext-background-effect-v1, so asking for blur there
+#    must say why it can't and still draw the card.
+start_popup --side port0=left --blur
+wait_for_log "drawing the cards without blur: the compositor has no ext_background_effect_manager_v1" >/dev/null
+plug_stick
+shot_card blur-on-sway "port0: 480 Mb/s"
+expect_card blur-on-sway left
+echo "ok: --blur on sway says the compositor can't blur, and still shows the card"
+stop_popup
+unplug_stick
+
+#    niri, nested in the headless sway, has the protocol: with --blur, GTK
+#    must hand it a blur region for the card's surface (libwayland logs
+#    `set_blur_region(wl_region#…)`); without --blur, never. The check reads
+#    the protocol log, since a solid background shows no blur. niri renders
+#    with EGL, which LIBGL_ALWAYS_SOFTWARE points at Mesa's software driver:
+#    the headless session has no GPU.
+: >"$WORK/niri.kdl"
+LIBGL_ALWAYS_SOFTWARE=1 niri -c "$WORK/niri.kdl" >"$WORK/niri.log" 2>&1 &
+NIRI_PID=$!
+NIRI_DISPLAY=
+for _ in $(seq 50); do
+  NIRI_DISPLAY=$(cd "$XDG_RUNTIME_DIR" && ls wayland-* 2>/dev/null | grep -v lock | grep -vx "$WAYLAND_DISPLAY" | head -1) || true
+  [[ -n "$NIRI_DISPLAY" ]] && break
+  sleep 0.1
+done
+[[ -n "$NIRI_DISPLAY" ]] || fail "niri did not start (see $WORK/niri.log)"
+# Plugs the stick into a popup on niri and keeps its protocol log as $1.log.
+protocol_log() { # name extra-args...
+  local name=$1
+  shift
+  WAYLAND_DISPLAY=$NIRI_DISPLAY WAYLAND_DEBUG=1 start_popup --side port0=left "$@"
+  wait_for_log "cablegram: ready" >/dev/null
+  plug_stick
+  wait_for_log "port0: 480 Mb/s" >/dev/null
+  # GTK sends the region with a frame of the slide-in.
+  sleep "$SLIDE_IN"
+  alive
+  stop_popup
+  unplug_stick
+  cp "$WORK/popup.log" "$WORK/$name.log"
+}
+protocol_log niri-blur --blur
+if grep -q "without blur" "$WORK/niri-blur.log"; then
+  fail "niri-blur: $(grep "without blur" "$WORK/niri-blur.log")"
+fi
+grep -q 'set_blur_region(wl_region#' "$WORK/niri-blur.log" || fail "niri-blur: GTK sent niri no blur region"
+echo "ok: --blur on niri gives the card's surface a blur region"
+protocol_log niri-plain
+if grep -q 'set_blur_region(wl_region#' "$WORK/niri-plain.log"; then
+  fail "niri-plain: GTK sent a blur region without --blur"
+fi
+echo "ok: without --blur, no blur region"
+kill "$NIRI_PID"
+wait "$NIRI_PID" 2>/dev/null || true
+NIRI_PID=
+
+# 8. A port that appears after startup has no side yet: the popup exits with
 #    status 1, so its service restarts it and placement runs again.
+start_popup --side port0=left
+wait_for_log "cablegram: ready" >/dev/null
 attr "$SYSFS/class/typec/port2" data_role "[host]"
 attr "$SYSFS/class/typec/port2" power_role "[sink]"
 report port2 '{"state":"disconnected"}'   # a report change makes it read again

@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::str::FromStr;
 
-use crate::observation::PortName;
+use crate::model::observation::PortName;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Side {
@@ -62,12 +62,31 @@ impl fmt::Display for SideError {
     }
 }
 
+/// The screen edge of every port present at startup. Sides are resolved
+/// once; a port that appears later has none (`Sides::unplaced`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Sides(BTreeMap<PortName, Side>);
+
+impl Sides {
+    pub fn side(&self, port: &PortName) -> Option<Side> {
+        self.0.get(port).copied()
+    }
+
+    /// The first of `ports` that has no side, if any.
+    pub fn unplaced<'a>(
+        &self,
+        ports: impl IntoIterator<Item = &'a PortName>,
+    ) -> Option<&'a PortName> {
+        ports.into_iter().find(|port| !self.0.contains_key(*port))
+    }
+}
+
 /// Each port's side: the user's choice where given, else the firmware's
 /// `physical_location/horizontal_position` when it is `left` or `right`.
 pub fn resolve_sides(
     firmware: &BTreeMap<PortName, Option<String>>,
     overrides: &BTreeMap<PortName, Side>,
-) -> Result<BTreeMap<PortName, Side>, SideError> {
+) -> Result<Sides, SideError> {
     if let Some(port) = overrides.keys().find(|port| !firmware.contains_key(port)) {
         return Err(SideError::NoSuchPort(port.clone()));
     }
@@ -84,7 +103,8 @@ pub fn resolve_sides(
                 })?;
             Ok((port.clone(), side))
         })
-        .collect()
+        .collect::<Result<_, _>>()
+        .map(Sides)
 }
 
 #[cfg(test)]
@@ -107,8 +127,17 @@ mod tests {
         let fw = firmware(&[("port0", Some("left")), ("port1", Some("left"))]);
         let overrides = BTreeMap::from([(port("port1"), Side::Right)]);
         let sides = resolve_sides(&fw, &overrides).unwrap();
-        assert_eq!(sides[&port("port0")], Side::Left);
-        assert_eq!(sides[&port("port1")], Side::Right);
+        assert_eq!(sides.side(&port("port0")), Some(Side::Left));
+        assert_eq!(sides.side(&port("port1")), Some(Side::Right));
+    }
+
+    #[test]
+    fn a_port_that_appears_later_is_unplaced() {
+        let sides = resolve_sides(&firmware(&[("port0", Some("left"))]), &BTreeMap::new()).unwrap();
+        let (port0, port2) = (port("port0"), port("port2"));
+        assert_eq!(sides.unplaced([&port0]), None);
+        assert_eq!(sides.unplaced([&port0, &port2]), Some(&port2));
+        assert_eq!(sides.side(&port2), None);
     }
 
     #[test]
@@ -126,7 +155,7 @@ mod tests {
     fn override_covers_a_port_without_firmware_data() {
         let overrides = BTreeMap::from([(port("port0"), Side::Left)]);
         let sides = resolve_sides(&firmware(&[("port0", None)]), &overrides).unwrap();
-        assert_eq!(sides[&port("port0")], Side::Left);
+        assert_eq!(sides.side(&port("port0")), Some(Side::Left));
     }
 
     #[test]

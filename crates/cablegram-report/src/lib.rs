@@ -1,9 +1,10 @@
 //! The report file contract between `cablegram-powerd` and `cablegram`:
 //! what a report holds, where it lives, and how it is written.
 //!
-//! The `ucsi` types inside `PortPower` (`PowerRole`, `NonPdMode`,
-//! `Contract`, `Pdo`) serialise as they are, so their names are part of the
-//! file format too. Both binaries ship from this workspace, so the format
+//! The `ucsi` types inside `PortPower` serialise as they are, so their
+//! names are part of the file format too: `PowerRole`, `NonPdMode`,
+//! `PdContract` (stored as its `rdo` and `source_pdos`), `SourcePdos` (a
+//! list of `Pdo`s) and `Pdo`. Both binaries ship from this workspace, so the format
 //! has no version.
 
 use std::fmt;
@@ -12,7 +13,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-use ucsi::{Contract, NonPdMode, PowerRole, SourcePdos};
+use ucsi::{NonPdMode, PdContract, PowerRole};
 
 /// Default directory for the reports, one `<port>.json` per Type-C port.
 /// The NixOS module creates it as the service's `RuntimeDirectory`
@@ -78,13 +79,12 @@ pub enum PortPower {
         role: PowerRole,
         mode: NonPdMode,
     },
-    /// A USB-PD contract. `source_pdos` are the profiles of whichever side
+    /// A USB-PD contract. Its PDOs are the profiles of whichever side
     /// supplies the power: the partner when `role` is `sink`, this machine
     /// when it is `source`.
     Contract {
         role: PowerRole,
-        contract: Contract,
-        source_pdos: SourcePdos,
+        contract: PdContract,
     },
     Error {
         message: String,
@@ -109,11 +109,19 @@ mod tests {
 
     #[test]
     fn report_with_pdos_out_of_source_order_is_refused() {
-        let json = r#"{"state":"contract","role":"sink",
-            "contract":{"object_position":1,"voltage_mv":20000,"current_ma":3000},
-            "source_pdos":[{"type":"fixed","voltage_mv":20000,"max_current_ma":3000}]}"#;
+        let json = r#"{"state":"contract","role":"sink","contract":{"rdo":268635436,
+            "source_pdos":[{"type":"fixed","voltage_mv":20000,"max_current_ma":3000}]}}"#;
         let error = serde_json::from_str::<PortPower>(json).unwrap_err();
         assert!(error.to_string().contains("5 V"), "{error}");
+    }
+
+    #[test]
+    fn report_whose_rdo_selects_a_missing_pdo_is_refused() {
+        // Object position 2 of a list with one PDO.
+        let json = r#"{"state":"contract","role":"sink","contract":{"rdo":537332162,
+            "source_pdos":[{"type":"fixed","voltage_mv":5000,"max_current_ma":3000}]}}"#;
+        let error = serde_json::from_str::<PortPower>(json).unwrap_err();
+        assert!(error.to_string().contains("PDO 2"), "{error}");
     }
 
     #[test]

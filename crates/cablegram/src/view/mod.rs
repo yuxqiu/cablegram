@@ -1,12 +1,16 @@
 //! The cards on screen: one layer-shell window per screen edge, holding a
 //! column of cards stacked from the bottom. Windows take no keyboard focus
-//! and let clicks through.
+//! and let clicks through. `blur_probe` asks the compositor whether it can
+//! blur behind them.
+
+pub mod blur_probe;
 
 use std::collections::BTreeMap;
 
-use cablegram::card::{Card, LINE_CHARS, Tone};
-use cablegram::observation::PortName;
-use cablegram::placement::Side;
+use cablegram::model::backdrop::Backdrop;
+use cablegram::model::card::{Card, LINE_CHARS, Tone};
+use cablegram::model::observation::PortName;
+use cablegram::model::placement::Side;
 use gtk4::{self as gtk, prelude::*};
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 
@@ -24,7 +28,9 @@ const FADE_OUT_MS: u32 = 350;
 // `.padding(.horizontal, 15).padding(.vertical, 10)`, and the headline is
 // its 15 pt. The 10 pt detail text (CablePeek: 11 pt), the stacking gap,
 // the line gaps, the dark fill and the marker colours (Apple's system green
-// and orange) are design choices.
+// and orange) are design choices, as is the fill of a blurred card: a little
+// lighter than the plain one, so the blur shows, and still dark enough to keep
+// the text readable over a busy background.
 const CARD_GAP: i32 = 8;
 const MARKER_GAP: i32 = 11;
 
@@ -36,6 +42,15 @@ window.cablegram { background: transparent; }
   border-radius: 14px;
   padding: 10px 15px;
   color: white;
+}
+/* CablePeek's cards are blurred too (`.ultraThinMaterial`, or `.glassEffect`
+   on macOS 26). The compositor picks the blur's strength; this radius only
+   has to reach GTK's threshold for asking it: a blur node of radius 20
+   (BACKGROUND_BLUR_THRESHOLD, gsk/gskblurutils.c), which GTK builds from
+   blur(10px) (radius twice the CSS value, gtk/gtkcssfiltervalue.c). */
+window.cablegram.blurred .card {
+  background: alpha(#1c1c1e, 0.8);
+  backdrop-filter: blur(10px);
 }
 .headline { font-size: 15pt; font-weight: 600; font-feature-settings: "tnum"; }
 .detail { font-size: 10pt; color: alpha(white, 0.68); }
@@ -79,7 +94,7 @@ struct CardWidget {
 }
 
 impl Overlay {
-    pub fn new() -> Self {
+    pub fn new(backdrop: Backdrop) -> Self {
         let provider = gtk::CssProvider::new();
         provider.load_from_string(CSS);
         let display = gtk::gdk::Display::default().expect("GTK is initialised with a display");
@@ -90,8 +105,8 @@ impl Overlay {
         );
         Overlay {
             edges: EdgeWindows {
-                left: EdgeWindow::new(Side::Left),
-                right: EdgeWindow::new(Side::Right),
+                left: EdgeWindow::new(Side::Left, backdrop),
+                right: EdgeWindow::new(Side::Right, backdrop),
             },
             cards: BTreeMap::new(),
         }
@@ -133,9 +148,13 @@ impl Overlay {
 }
 
 impl EdgeWindow {
-    fn new(side: Side) -> Self {
+    fn new(side: Side, backdrop: Backdrop) -> Self {
         let window = gtk::Window::new();
         window.add_css_class("cablegram");
+        match backdrop {
+            Backdrop::Plain => {}
+            Backdrop::Blurred => window.add_css_class("blurred"),
+        }
         window.init_layer_shell();
         window.set_namespace(Some("cablegram"));
         window.set_layer(Layer::Overlay);

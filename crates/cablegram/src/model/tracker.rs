@@ -9,8 +9,8 @@
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
-use crate::card::{Card, Phase, PowerReport};
-use crate::observation::{Device, DeviceId, Observation, PortName, Report};
+use crate::model::card::{Card, Phase, PowerReport};
+use crate::model::observation::{Device, DeviceId, Observation, PortName, Report};
 
 /// After this long the card stops saying "Detecting …" (CablePeek: `age > 3`).
 pub const SETTLE: Duration = Duration::from_secs(3);
@@ -18,7 +18,7 @@ pub const SETTLE: Duration = Duration::from_secs(3);
 /// (CablePeek: `age > 8`).
 pub const UPDATE_WINDOW: Duration = Duration::from_secs(8);
 /// A card stays this long after its last change (CablePeek: `seconds = 4`,
-/// and the README's "It stays for four seconds").
+/// and CablePeek's README: "It stays for four seconds").
 pub const VISIBLE_FOR: Duration = Duration::from_secs(4);
 /// A device that appears up to this long before a plug still belongs to it:
 /// USB enumeration and Type-C partner registration are separate kernel
@@ -341,10 +341,12 @@ impl Arrivals {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::card::Tone;
-    use crate::observation::{Device, DeviceKind, Port, Report, UsbCapability, UsbClass};
+    use crate::model::card::Tone;
+    use crate::model::observation::{
+        Device, DeviceKind, Medium, Port, Report, UsbCapability, UsbClass, UsbPosition,
+    };
     use cablegram_report::PortPower;
-    use ucsi::{Contract, Pdo, PowerRole, SourcePdos};
+    use ucsi::{PdContract, Pdo, PowerRole, SourcePdos};
 
     fn port(name: &str) -> PortName {
         PortName(name.into())
@@ -383,18 +385,17 @@ mod tests {
         current_ma: u32,
         written_at: Instant,
     ) -> Observation {
+        let fixed = |voltage_mv, max_current_ma| Pdo::Fixed {
+            voltage_mv,
+            max_current_ma,
+        };
+        let pdos = SourcePdos::new(vec![fixed(5_000, 3_000), fixed(20_000, 4_500)]).unwrap();
+        // pd.h: object position 2 at bit 28, the current in 10 mA units at
+        // bits 10 and 0.
+        let rdo = (2 << 28) | ((current_ma / 10) << 10) | (current_ma / 10);
         let power = PortPower::Contract {
             role: PowerRole::Sink,
-            contract: Contract {
-                object_position: 1,
-                voltage_mv: 20_000,
-                current_ma,
-            },
-            source_pdos: SourcePdos::new(vec![Pdo::Fixed {
-                voltage_mv: 5_000,
-                max_current_ma: 3_000,
-            }])
-            .unwrap(),
+            contract: PdContract::new(rdo, pdos).unwrap(),
         };
         obs.reports
             .get_or_insert_default()
@@ -429,8 +430,9 @@ mod tests {
     const DRIVE: (&str, DeviceKind) = (
         "2-1",
         DeviceKind::Usb {
-            class: UsbClass::Storage,
+            class: UsbClass::Storage(Medium::Inserted),
             capability: UsbCapability::SuperSpeed,
+            position: UsbPosition::RootPort,
             link_kbps: 10_000_000,
         },
     );
@@ -532,6 +534,7 @@ mod tests {
             DeviceKind::Usb {
                 class: UsbClass::Other,
                 capability: UsbCapability::Usb2,
+                position: UsbPosition::RootPort,
                 link_kbps: 480_000,
             },
         );

@@ -323,12 +323,69 @@ impl Pdo {
 }
 
 /// The power contract the sink agreed to.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Contract {
     /// 1-based position of the selected PDO in the source's list.
-    pub object_position: u8,
-    pub voltage_mv: u32,
-    pub current_ma: u32,
+    object_position: u8,
+    voltage_mv: u32,
+    current_ma: u32,
+}
+
+/// A USB-PD contract with what it came from: the sink's RDO and the
+/// source's PDOs. `PdContract::new` is the only way to build one, and it
+/// works the contract out with `Contract::negotiated`, so the contract and
+/// the PDOs can't disagree. It is stored as the RDO and the PDOs, and read
+/// back by working the contract out again.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "PdContractParts", into = "PdContractParts")]
+pub struct PdContract {
+    rdo: u32,
+    source_pdos: SourcePdos,
+    contract: Contract,
+}
+
+/// What a `PdContract` is stored as.
+#[derive(Serialize, Deserialize)]
+struct PdContractParts {
+    rdo: u32,
+    source_pdos: SourcePdos,
+}
+
+impl PdContract {
+    pub fn new(rdo: u32, source_pdos: SourcePdos) -> Result<Self, ContractError> {
+        let contract = Contract::negotiated(rdo, &source_pdos)?;
+        Ok(PdContract {
+            rdo,
+            source_pdos,
+            contract,
+        })
+    }
+
+    pub fn contract(&self) -> Contract {
+        self.contract
+    }
+
+    /// The profiles of whichever side supplies the power.
+    pub fn source_pdos(&self) -> &SourcePdos {
+        &self.source_pdos
+    }
+}
+
+impl TryFrom<PdContractParts> for PdContract {
+    type Error = ContractError;
+
+    fn try_from(parts: PdContractParts) -> Result<Self, ContractError> {
+        PdContract::new(parts.rdo, parts.source_pdos)
+    }
+}
+
+impl From<PdContract> for PdContractParts {
+    fn from(contract: PdContract) -> Self {
+        PdContractParts {
+            rdo: contract.rdo,
+            source_pdos: contract.source_pdos,
+        }
+    }
 }
 
 impl Contract {
@@ -360,6 +417,10 @@ impl Contract {
             voltage_mv,
             current_ma,
         })
+    }
+
+    pub fn object_position(&self) -> u8 {
+        self.object_position
     }
 
     pub fn power_mw(&self) -> u32 {

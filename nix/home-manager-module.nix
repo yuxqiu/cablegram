@@ -42,6 +42,17 @@ in
         data. cablegram refuses to start if a port has neither.
       '';
     };
+    blur = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      description = ''
+        Blur what is behind the cards, and draw them lighter to show it.
+        Needs GTK 4.24 and a compositor with the ext-background-effect-v1
+        protocol (niri 26.04, Hyprland 0.56, KDE Plasma 6.7 or newer; not
+        Sway). Where the cards can't be blurred, cablegram logs why and draws
+        them plain.
+      '';
+    };
   };
 
   config = lib.mkIf cfg.enable {
@@ -52,7 +63,9 @@ in
         After = [ "graphical-session.target" ];
       };
       Service = {
-        ExecStart = lib.escapeShellArgs ([ (lib.getExe cfg.package) ] ++ sideArgs);
+        ExecStart = lib.escapeShellArgs (
+          [ (lib.getExe cfg.package) ] ++ sideArgs ++ lib.optional cfg.blur "--blur"
+        );
         Restart = "on-failure";
         # Waits out systemd's default start limit (5 starts in 10 s), so a
         # session that starts before the Type-C ports exist still gets the

@@ -1,50 +1,13 @@
 //! One reading of the machine's USB-C state: which ports have something
 //! plugged in, which USB / USB4 devices exist, and what `cablegram-powerd`
-//! reports about power. `Source` takes it from sysfs and the helper's
-//! report files; `tracker` consumes it.
+//! reports about power. `input::Source` reads it; `tracker` consumes it.
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use cablegram_report::PortPower;
 
 pub use cablegram_report::PortName;
-
-use crate::reports;
-use crate::sysfs::{SysfsReader, SysfsReading};
-
-/// Where readings come from: sysfs, and the directory the helper writes
-/// its reports to.
-pub struct Source {
-    sysfs: SysfsReader,
-    report_dir: PathBuf,
-}
-
-impl Source {
-    pub fn new(sysfs_root: &Path, report_dir: &Path) -> Self {
-        Source {
-            sysfs: SysfsReader::new(sysfs_root),
-            report_dir: report_dir.to_path_buf(),
-        }
-    }
-
-    pub fn observe(&mut self) -> Observation {
-        let SysfsReading { ports, devices } = self.sysfs.read();
-        Observation {
-            ports,
-            devices,
-            reports: reports::read(&self.report_dir),
-        }
-    }
-
-    /// The first reading, with each of its ports' firmware side, if any
-    /// (`SysfsReader::firmware_positions`), from the same pass over sysfs.
-    pub fn first_reading(&mut self) -> (Observation, BTreeMap<PortName, Option<String>>) {
-        let observation = self.observe();
-        (observation, self.sysfs.firmware_positions())
-    }
-}
 
 /// Stable identity of a device while it stays plugged in.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -103,6 +66,7 @@ pub enum DeviceKind {
     Usb {
         class: UsbClass,
         capability: UsbCapability,
+        position: UsbPosition,
         /// Negotiated link speed in kb/s (low speed is 1.5 Mb/s).
         link_kbps: u32,
     },
@@ -113,14 +77,33 @@ pub enum DeviceKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UsbClass {
     /// A device with a mass-storage interface.
-    Storage,
+    Storage(Medium),
     /// Any other USB device, hubs included.
     Other,
 }
 
+/// Whether a storage device holds a medium: one of its block devices has a
+/// size above zero. An empty card reader has block devices of size 0.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Medium {
+    Inserted,
+    /// No medium, or no block device yet.
+    Empty,
+}
+
+/// Where a USB device hangs in the tree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UsbPosition {
+    /// On a root-hub port: the device at the far end of the cable, such as
+    /// a stick or a dock's hub. Devices tunnelled through USB4 sit here too.
+    RootPort,
+    /// Behind a hub, such as a dock's card reader.
+    BehindHub,
+}
+
 /// Whether a USB device can run SuperSpeed (USB 3), whatever link it
 /// trained: read from the capabilities in its Binary Object Store
-/// (`sysfs::capability`). Which SuperSpeed rate it reaches isn't claimed.
+/// (`input::sysfs::capability`). Which SuperSpeed rate it reaches isn't claimed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UsbCapability {
     SuperSpeed,

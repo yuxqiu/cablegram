@@ -31,6 +31,7 @@
             pkgs.clippy
             pkgs.rustfmt
             pkgs.sway
+            pkgs.niri
             pkgs.grim
             pkgs.swaybg
             pkgs.bc

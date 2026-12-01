@@ -1,6 +1,6 @@
 # Handoff
 
-Last updated: 2026-12-01 05:53 UTC
+Last updated: 2026-12-01 06:45 UTC
 
 ## Current state
 
@@ -8,13 +8,13 @@ Last updated: 2026-12-01 05:53 UTC
   - `crates/ucsi`: pure UCSI encoding and decoding: typed status, two-page PDO reads.
   - `crates/cablegram-report`: the contract both binaries depend on: `PortPower` (the report file), `PortName`, report naming and atomic writing.
   - `crates/cablegram-powerd`: root helper. Its lib holds the helper's pure logic: connector mapping and building a report from UCSI answers.
-  - `crates/cablegram`: card, tracker, placement (pure); sysfs and reports (I/O, combined by `observation::Source`); ui (GTK layer-shell); main (wiring).
+  - `crates/cablegram`, laid out as model, view and controller: `model/` (observation types and the pure rules: card, tracker, placement, backdrop), `input/` (reads sysfs and the helper's reports into an observation; `Source`), `view/` (GTK layer-shell overlay and the blur probe, binary-only), `main.rs` (the controller: events in, model decides, view draws).
 - **Flake.** Packages, a dev shell, `nixosModules.default` (hardened `cablegram-powerd.service`) and `homeManagerModules.default` (`services.cablegram` with `sides`). `nix flake check` passes; it builds both packages with their tests and asserts on the generated units.
 - **CI.** `.github/workflows/ci.yml` runs `nix flake check` on x86_64 and aarch64; it now includes Clippy and rustdoc (warnings denied) and rustfmt. `release.yml` builds both binaries for published releases.
 - **Private notes.** `private/` is git-ignored and holds machine-specific findings (the ACPI analysis).
 - **Tests.**
-  - 97 Cargo tests pass. The fixture integration suite passed 40 of 40 release runs after the timing fix.
-  - `scripts/headless-e2e.sh` passes all 18 checks: startup refusal, card text on each edge, the slide-in animation, still visible at 3.5 s, gone after 4 s plus the fade, removed on unplug before its 4 s timer, two cards stacking, a card after a faded one sitting at the bottom edge, exit on a port that appears after startup.
+  - 112 Cargo tests pass. The fixture integration suite passed 40 of 40 release runs after the timing fix.
+  - `scripts/headless-e2e.sh` passes all 23 checks: startup refusal, card text on each edge, the slide-in animation, still visible at 3.5 s, gone after 4 s plus the fade, removed on unplug before its 4 s timer, two cards stacking, a card after a faded one sitting at the bottom edge, exit on a port that appears after startup, and `--blur` (logged and plain on sway; a blur region in nested niri, none without the flag).
   - The fixture, slide-in, unplug, bottom-edge and late-port checks were each shown to fail on a deliberately broken build.
 - **Thermos.** Whole-codebase review iterated over several rounds (two reviewers each), including rounds by fresh reviewers given no history, until both reported no findings. The one optional item left unapplied: turning `ConnectType` back into a string match, which would undo the user's request for an enum. Decisions are in `docs/DECISIONS.md`.
 - **Name, README and license.** The project is cablegram (`github:yuxqiu/cablegram`). `README.md` is written; `LICENSE` is MIT, copyright yuxqiu.

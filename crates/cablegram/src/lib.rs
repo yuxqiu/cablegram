@@ -1,11 +1,6 @@
-//! The parts of the popup that don't touch GTK: reading the hardware
-//! (`sysfs`) and the helper's reports (`reports`) into an `observation`,
-//! deciding what a card says (`card`), when it shows (`tracker`) and on
-//! which screen edge (`placement`).
+//! The parts of the popup that don't touch GTK: the `model` (the data and
+//! the pure rules over it) and the `input` that reads the machine into it.
+//! The binary adds the `view` (GTK) and wires them together in `main.rs`.
 
-pub mod card;
-pub mod observation;
-pub mod placement;
-pub mod reports;
-pub mod sysfs;
-pub mod tracker;
+pub mod input;
+pub mod model;

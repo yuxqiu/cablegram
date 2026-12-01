@@ -8,7 +8,7 @@ use std::time::{Instant, SystemTime};
 
 use cablegram_report::PortPower;
 
-use crate::observation::{PortName, Report};
+use crate::model::observation::{PortName, Report};
 
 /// The helper's reports by port, or `None` when its directory is missing:
 /// the helper isn't running (systemd removes its RuntimeDirectory on stop).

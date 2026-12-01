@@ -22,7 +22,7 @@ The flake only sees files in the git index, so `git add` new files before runnin
 | Unit | `cargo test` | `ucsi` decoding (including captured firmware responses); `cablegram-report` file naming and JSON shape; `cablegram-powerd` connector mapping and report logic against a fake firmware; the popup's card text, tracker timing and attribution, and side resolution |
 | Fixture integration | `cargo test -p cablegram --test source` | The popup's I/O layer against hand-built sysfs trees and report files, plus source → tracker → card end to end |
 | Nix (what CI runs) | `nix flake check` | Builds both packages; runs every crate's tests (`cargo test --workspace`) in the sandbox; Clippy and rustdoc on the workspace with warnings denied; rustfmt and nixfmt; and the NixOS and Home Manager modules, asserting on the generated services |
-| Headless GUI | `scripts/headless-e2e.sh` | The real `cablegram` binary in a headless sway (see below) |
+| Headless GUI | `scripts/headless-e2e.sh` | The real `cablegram` binary in a headless sway, and in niri nested in it for blur (see below) |
 
 `scripts/headless-e2e.sh` runs the real binary against a fixture tree and "plugs" devices by editing it. It checks that:
 
@@ -33,6 +33,8 @@ The flake only sees files in the git index, so `git add` new files before runnin
 - unplugging removes it before its 4 s timer would have (measured from when it was shown)
 - two cards on one edge stack
 - a card shown after another on its edge has faded sits at the bottom edge, with no gap
+- `--blur` on sway logs that the compositor can't blur and still shows the card
+- `--blur` in niri (nested in the headless sway, rendering with Mesa's software driver) gives the card's surface a blur region, and without `--blur` there is none; the check reads the libwayland protocol log (`WAYLAND_DEBUG=1`), since a solid background can't show blur
 - a port that appears after startup makes it exit with status 1
 
 It builds `target/debug/cablegram` first and exits non-zero on failure. `BIN=…` tests another binary instead (e.g. `$(nix build --print-out-paths .#cablegram)/bin/cablegram`); `WORK=…` keeps logs and screenshots there. CI doesn't run it yet: it hasn't been tried on GitHub's runners, and its screenshots are timed against the popup's animations, which assumes a machine that isn't overloaded.
@@ -54,9 +56,11 @@ sudo ./target/debug/cablegram-powerd                        # keeps watching; wr
 ./target/debug/cablegram                                                  # add --side portN=left|right as needed
 ```
 
+With `--blur`, a line `cablegram: drawing the cards without blur: …` at startup says which part can't blur (GTK version, `GDK_WAYLAND_DISABLE`, or the compositor). `WAYLAND_DEBUG=1 cablegram --blur 2>&1 | grep blur_region` shows the region GTK sends once a card is up.
+
 `cablegram` shows nothing for devices already plugged in when it starts; plug something in to see a card. Each card it shows is also printed to stderr (the journal, under the Home Manager service).
 
-A report file holds one port's power state, e.g. `{"state":"contract","role":"sink","contract":{"object_position":4,"voltage_mv":20000,"current_ma":4500},"source_pdos":[…]}`; its name is the port.
+A report file holds one port's power state, e.g. `{"state":"contract","role":"sink","contract":{"rdo":1132923330,"source_pdos":[…]}}`; the popup works the contract out again from the RDO and the PDOs; its name is the port.
 
 ## NixOS / Home Manager
 

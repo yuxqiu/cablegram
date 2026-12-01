@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
-use cablegram_powerd::{SysfsPort, read_port_power, ucsi_connector_for_node};
+use cablegram_powerd::{AcpiChild, SysfsPort, read_port_power, ucsi_connector_for_node};
 use cablegram_report::{PortName, PortPower, write_report};
 use clap::Parser;
 use ucsi::{Command, Connector, Response};
@@ -153,14 +153,29 @@ fn ucsi_connector(port_dir: &Path) -> Result<Connector, String> {
         // `file_type` doesn't follow symlinks, so `physical_node` and
         // `subsystem` links are skipped.
         if entry.file_type().is_ok_and(|t| t.is_dir()) && entry.path().join("path").exists() {
-            children.push(entry.file_name().to_string_lossy().into_owned());
+            // `status` exists only for a device with `_STA`.
+            let status_file = entry.path().join("status");
+            let status = match fs::read_to_string(&status_file) {
+                Ok(text) => Some(
+                    text.trim()
+                        .parse::<u64>()
+                        .map_err(|e| format!("{}: {e}", status_file.display()))?,
+                ),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+                Err(e) => return Err(format!("{}: {e}", status_file.display())),
+            };
+            children.push((entry.file_name().to_string_lossy().into_owned(), status));
         }
     }
     let port_name = port_node
         .file_name()
         .map(|n| n.to_string_lossy())
         .unwrap_or_default();
-    ucsi_connector_for_node(&port_name, children.iter().map(String::as_str))
+    let children = children.iter().map(|(name, status)| AcpiChild {
+        name,
+        status: *status,
+    });
+    ucsi_connector_for_node(&port_name, children)
 }
 
 /// The debugfs files of one UCSI device: `command` takes a command and

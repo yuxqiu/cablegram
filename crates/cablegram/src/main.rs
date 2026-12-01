@@ -1,7 +1,7 @@
 //! Shows a card at the screen edge when something is plugged into a USB-C
-//! port. Wiring only: events in, `Tracker` decides, `Overlay` draws.
+//! port. Wiring only: events in, `Tracker` decides, `view` draws.
 
-mod ui;
+mod view;
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -10,9 +10,11 @@ use std::process::ExitCode;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use cablegram::observation::{PortName, Source};
-use cablegram::placement::{self, Side, SideError};
-use cablegram::tracker::{Effect, Tracker};
+use cablegram::input::Source;
+use cablegram::model::backdrop::{self, Backdrop};
+use cablegram::model::observation::PortName;
+use cablegram::model::placement::{self, Side, SideError, Sides};
+use cablegram::model::tracker::{Effect, Tracker};
 use clap::Parser;
 use gtk4::{self as gtk, gio, glib, prelude::*};
 use usbeehive::watch::{Watcher, WatcherConfig};
@@ -33,6 +35,11 @@ struct Args {
     /// Read hardware state from this tree instead of /sys (for tests).
     #[arg(long, default_value = "/sys", hide = true)]
     sysfs_root: PathBuf,
+    /// Blur what is behind the cards. Needs GTK 4.24 and a compositor with
+    /// the ext-background-effect protocol; without them, cablegram says why
+    /// and draws plain cards.
+    #[arg(long)]
+    blur: bool,
 }
 
 fn parse_side(arg: &str) -> Result<(PortName, Side), String> {
@@ -45,9 +52,8 @@ fn parse_side(arg: &str) -> Result<(PortName, Side), String> {
 struct App {
     source: Source,
     tracker: Tracker,
-    /// The screen edge of every port present at startup.
-    sides: BTreeMap<PortName, Side>,
-    overlay: ui::Overlay,
+    sides: Sides,
+    overlay: view::Overlay,
     refresh_pending: bool,
     main_loop: glib::MainLoop,
     /// Why the main loop was stopped, for `run` to return.
@@ -98,9 +104,17 @@ fn run(args: Args) -> Result<(), Failure> {
     }
 
     // Subscribe before the first reading, so no change falls between them;
-    // events queue until the main loop runs.
+    // events queue until the main loop runs. `block` brings the disks of
+    // storage devices: usb-storage adds them after its scan delay, after the
+    // `usb` events, and a card reader reports a medium going in or out as a
+    // `change` of its disk.
     let mut watcher = Watcher::with_config(&WatcherConfig {
-        subsystems: vec!["usb".into(), "typec".into(), "thunderbolt".into()],
+        subsystems: vec![
+            "usb".into(),
+            "typec".into(),
+            "thunderbolt".into(),
+            "block".into(),
+        ],
     })
     .map_err(|e| format!("cannot watch udev: {e}"))?;
     // The helper rewrites its reports after every power change; that is a
@@ -124,7 +138,7 @@ fn run(args: Args) -> Result<(), Failure> {
         source,
         tracker: Tracker::new(initial, read_at),
         sides,
-        overlay: ui::Overlay::new(),
+        overlay: view::Overlay::new(backdrop(args.blur)),
         refresh_pending: false,
         main_loop: glib::MainLoop::new(None, false),
         fatal: None,
@@ -150,6 +164,29 @@ fn run(args: Args) -> Result<(), Failure> {
     }
 }
 
+/// The cards' backdrop: blurred if asked for and every part of the chain can
+/// do it, otherwise plain, with the reason logged.
+fn backdrop(blur: bool) -> Backdrop {
+    if !blur {
+        return Backdrop::Plain;
+    }
+    let gtk_version = (gtk::major_version(), gtk::minor_version());
+    let gdk_wayland_disable = std::env::var("GDK_WAYLAND_DISABLE").ok();
+    let checked = backdrop::check_gtk(gtk_version, gdk_wayland_disable.as_deref())
+        .map_err(|blocker| blocker.to_string())
+        .and_then(|()| view::blur_probe::probe())
+        .and_then(|compositor| {
+            backdrop::check_compositor(compositor).map_err(|blocker| blocker.to_string())
+        });
+    match checked {
+        Ok(()) => Backdrop::Blurred,
+        Err(reason) => {
+            eprintln!("cablegram: drawing the cards without blur: {reason}");
+            Backdrop::Plain
+        }
+    }
+}
+
 fn schedule_refresh(app: &Rc<RefCell<App>>) {
     if std::mem::replace(&mut app.borrow_mut().refresh_pending, true) {
         return;
@@ -159,11 +196,7 @@ fn schedule_refresh(app: &Rc<RefCell<App>>) {
         step(&app, |state, now| {
             state.refresh_pending = false;
             let observation = state.source.observe();
-            if let Some(port) = observation
-                .ports
-                .keys()
-                .find(|p| !state.sides.contains_key(*p))
-            {
+            if let Some(port) = state.sides.unplaced(observation.ports.keys()) {
                 // Sides are resolved once, at startup. Under the Home Manager
                 // service, the restart resolves them again with this port.
                 state.fatal = Some(format!(
@@ -188,15 +221,18 @@ fn step(app: &Rc<RefCell<App>>, decide: fn(&mut App, Instant) -> Vec<Effect>) {
             Effect::Show { port, card } => {
                 // One line per card shown, so the journal says what the user
                 // saw: the headline, then each line under it after " | ".
+                // Device names come from the device's descriptors, so control
+                // characters are escaped: a name can't start a fake log line.
                 let shown = std::iter::once(&card.headline)
                     .chain(&card.lines)
                     .map(String::as_str)
                     .collect::<Vec<_>>()
                     .join(" | ");
-                eprintln!("{port}: {shown}");
-                // Every port in a reading has a side: `schedule_refresh`
-                // exits on one that doesn't.
-                let side = state.sides[port];
+                eprintln!("{port}: {}", shown.escape_debug());
+                let side = state
+                    .sides
+                    .side(port)
+                    .expect("every port in a reading has a side: schedule_refresh exits otherwise");
                 state.overlay.show(port, side, card);
             }
             Effect::Hide { port } => state.overlay.hide(port),

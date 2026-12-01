@@ -5,7 +5,8 @@
 
 use cablegram_report::PortPower;
 use ucsi::{
-    Command, Connector, ConnectorStatus, Contract, PdoPage, PowerRole, Response, SourcePdos, Supply,
+    Command, Connector, ConnectorStatus, PdContract, PdoPage, PowerRole, Response, SourcePdos,
+    Supply,
 };
 
 /// Whether debugfs is mounted at `mount_point`, from the text of
@@ -32,13 +33,33 @@ pub fn blocking_lockdown(lockdown: &str) -> Option<&str> {
     (active != "none").then_some(active)
 }
 
-/// The UCSI connector whose firmware node is `port_node`, given the names of
-/// all ACPI child devices of the UCSI device.
+/// One ACPI child device of the UCSI device: its sysfs name, and its `_STA`
+/// value when it has one (the `status` attribute, printed in decimal;
+/// drivers/acpi/device_sysfs.c).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AcpiChild<'a> {
+    pub name: &'a str,
+    pub status: Option<u64>,
+}
+
+impl AcpiChild<'_> {
+    /// Whether the kernel counts the device as present: `_STA` has the
+    /// present (bit 0) or functional (bit 3) bit set, or the device has no
+    /// `_STA`, which ACPI treats as present (`acpi_device_is_present`,
+    /// drivers/acpi/scan.c).
+    fn is_present(&self) -> bool {
+        self.status.is_none_or(|sta| sta & 0b1001 != 0)
+    }
+}
+
+/// The UCSI connector whose firmware node is `port_node`, given all ACPI
+/// child devices of the UCSI device.
 ///
-/// The kernel gives connector N the N-th child node of the UCSI device, in
-/// the order the children were registered (`ucsi_find_fwnode`,
-/// `drivers/usb/typec/ucsi/ucsi.c`; `acpi_get_next_subnode`,
-/// `drivers/acpi/property.c`). A child without a `_HID` is named
+/// The kernel gives connector N the N-th present child node of the UCSI
+/// device, in the order the children were registered (`ucsi_find_fwnode`,
+/// `drivers/usb/typec/ucsi/ucsi.c`; for ACPI nodes `device_for_each_child_node`
+/// walks `acpi_get_next_present_subnode`, `drivers/acpi/property.c`, which
+/// skips children that aren't present). A child without a `_HID` is named
 /// `device:<hex>`, numbered from one counter in that same registration order
 /// (`acpi_device_set_name`, `drivers/acpi/scan.c`), so sorting by that
 /// number restores the kernel's order. A child with a `_HID` gets its number
@@ -48,11 +69,12 @@ pub fn blocking_lockdown(lockdown: &str) -> Option<&str> {
 /// child of the UCSI device.
 pub fn ucsi_connector_for_node<'a>(
     port_node: &str,
-    child_nodes: impl IntoIterator<Item = &'a str>,
+    child_nodes: impl IntoIterator<Item = AcpiChild<'a>>,
 ) -> Result<Connector, String> {
     let mut numbered = child_nodes
         .into_iter()
-        .map(|name| {
+        .filter(AcpiChild::is_present)
+        .map(|AcpiChild { name, .. }| {
             name.strip_prefix("device:")
                 .and_then(|hex| u32::from_str_radix(hex, 16).ok())
                 .map(|number| (number, name))
@@ -152,12 +174,8 @@ pub fn read_port_power<E: std::fmt::Display>(
     }
 
     let source_pdos = SourcePdos::new(source_pdos).map_err(|e| e.to_string())?;
-    let contract = Contract::negotiated(rdo, &source_pdos).map_err(|e| e.to_string())?;
-    Ok(PortPower::Contract {
-        role,
-        contract,
-        source_pdos,
-    })
+    let contract = PdContract::new(rdo, source_pdos).map_err(|e| e.to_string())?;
+    Ok(PortPower::Contract { role, contract })
 }
 
 #[cfg(test)]
@@ -197,7 +215,8 @@ mod tests {
         // hex and compared as numbers: 0x100 comes after 0xff, though "100"
         // sorts before "ff" as text.
         let children = ["device:100", "device:ff", "device:09"];
-        let number = |node| ucsi_connector_for_node(node, children).map(Connector::number);
+        let number =
+            |node| ucsi_connector_for_node(node, present(&children)).map(Connector::number);
         assert_eq!(number("device:09"), Ok(1));
         assert_eq!(number("device:ff"), Ok(2));
         assert_eq!(number("device:100"), Ok(3));
@@ -205,13 +224,43 @@ mod tests {
 
     #[test]
     fn connector_order_with_a_hid_child_is_refused() {
-        let error = ucsi_connector_for_node("device:62", ["device:62", "PNP0C0A:00"]).unwrap_err();
+        let error = ucsi_connector_for_node("device:62", present(&["device:62", "PNP0C0A:00"]))
+            .unwrap_err();
         assert!(error.contains("PNP0C0A:00"), "{error}");
     }
 
     #[test]
     fn port_node_outside_the_ucsi_device_is_refused() {
-        assert!(ucsi_connector_for_node("device:01", ["device:62"]).is_err());
+        assert!(ucsi_connector_for_node("device:01", present(&["device:62"])).is_err());
+    }
+
+    /// Children without `_STA`, which count as present.
+    fn present<'a>(names: &[&'a str]) -> Vec<AcpiChild<'a>> {
+        names
+            .iter()
+            .map(|&name| AcpiChild { name, status: None })
+            .collect()
+    }
+
+    #[test]
+    fn connectors_count_only_present_children() {
+        let child = |name, status| AcpiChild { name, status };
+        // device:62's _STA is 0: not present, so device:63 is connector 1.
+        let children = [
+            child("device:62", Some(0)),
+            child("device:63", Some(0xf)),
+            child("device:64", None),
+        ];
+        let number = |node| ucsi_connector_for_node(node, children).map(Connector::number);
+        assert_eq!(number("device:63"), Ok(1));
+        assert_eq!(number("device:64"), Ok(2));
+        assert!(number("device:62").is_err());
+        // Functional without present still counts (bit 3).
+        let functional = [child("device:62", Some(0b1000)), child("device:63", None)];
+        assert_eq!(
+            ucsi_connector_for_node("device:63", functional).map(Connector::number),
+            Ok(2)
+        );
     }
 
     // Captured on the test laptop (docs/hardware-findings.md).
@@ -269,17 +318,14 @@ mod tests {
             firmware(&mut sent, &answers),
         )
         .unwrap();
-        let PortPower::Contract {
-            role,
-            contract,
-            source_pdos,
-        } = power
-        else {
+        let PortPower::Contract { role, contract } = power else {
             panic!("expected a contract, got {power:?}");
         };
+        let source_pdos = contract.source_pdos().clone();
+        let contract = contract.contract();
         assert_eq!(role, PowerRole::Sink);
         assert_eq!(contract.power_mw(), 90_000);
-        assert_eq!(contract.object_position, 4);
+        assert_eq!(contract.object_position(), 4);
         assert_eq!(source_pdos.as_slice().len(), 4);
         assert_eq!(
             sent,
@@ -314,7 +360,7 @@ mod tests {
             panic!("expected a contract, got {power:?}");
         };
         assert_eq!(role, PowerRole::Source);
-        assert_eq!(contract.power_mw(), 7_500);
+        assert_eq!(contract.contract().power_mw(), 7_500);
         // One short page: no second read.
         assert_eq!(sent, vec![status(), pdos(PdoOwner::Local, PdoPage::First)]);
     }

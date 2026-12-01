@@ -8,11 +8,13 @@ use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime};
 use tempfile::TempDir;
 
-use cablegram::card::Tone;
-use cablegram::observation::{
-    DeviceId, DeviceKind, PortName, Source, Usb4Link, Usb4Protocol, UsbCapability, UsbClass,
+use cablegram::input::Source;
+use cablegram::model::card::Tone;
+use cablegram::model::observation::{
+    DeviceId, DeviceKind, Medium, PortName, Usb4Link, Usb4Protocol, UsbCapability, UsbClass,
+    UsbPosition,
 };
-use cablegram::tracker::{Effect, SETTLE, Tracker};
+use cablegram::model::tracker::{Effect, SETTLE, Tracker};
 
 fn usb(bus_port: &str) -> DeviceId {
     DeviceId::Usb {
@@ -124,6 +126,16 @@ impl Machine {
         );
     }
 
+    /// Gives the storage device `bus_port` a disk of `sectors` 512-byte
+    /// sectors, where usb-storage puts it:
+    /// `<interface>/host0/target0:0:0/0:0:0:0/block/sda/size`.
+    fn disk(&self, bus_port: &str, sectors: &str) {
+        let block = self.usb().join(bus_port).join(format!(
+            "{bus_port}:1.0/host0/target0:0:0/0:0:0:0/block/sda"
+        ));
+        write(&block, &[("size", sectors)]);
+    }
+
     /// Wires the root-hub device `bus_port` (e.g. `3-5`) to its root-hub
     /// port the way the kernel does: a `port` link in the device directory
     /// to the port directory, which has `connect_type` and, when the
@@ -175,8 +187,7 @@ impl Machine {
 }
 
 const CHARGING_90W: &str = r#"{"state":"contract","role":"sink",
-  "contract":{"object_position":2,"voltage_mv":20000,"current_ma":4500},
-  "source_pdos":[{"type":"fixed","voltage_mv":5000,"max_current_ma":3000},{"type":"fixed","voltage_mv":20000,"max_current_ma":4500}]}"#;
+  "contract":{"rdo":537332162,"source_pdos":[{"type":"fixed","voltage_mv":5000,"max_current_ma":3000},{"type":"fixed","voltage_mv":20000,"max_current_ma":4500}]}}"#;
 
 fn plug_in_usb4_display(m: &Machine) {
     m.plug("port1");
@@ -225,6 +236,7 @@ fn reads_ports_devices_and_power() {
         DeviceKind::Usb {
             class: UsbClass::Other,
             capability: usb3,
+            position: UsbPosition::RootPort,
             link_kbps: 10_000_000
         }
     );
@@ -233,14 +245,16 @@ fn reads_ports_devices_and_power() {
         DeviceKind::Usb {
             class: UsbClass::Other,
             capability: usb3,
+            position: UsbPosition::BehindHub,
             link_kbps: 5_000_000
         }
     );
     assert_eq!(
         device(&usb("3-1")).kind,
         DeviceKind::Usb {
-            class: UsbClass::Storage,
+            class: UsbClass::Storage(Medium::Empty),
             capability: usb3,
+            position: UsbPosition::RootPort,
             link_kbps: 5_000_000
         }
     );
@@ -298,8 +312,9 @@ fn superspeed_capability_comes_from_the_bos_whatever_the_link() {
     assert_eq!(
         kind("3-1"),
         DeviceKind::Usb {
-            class: UsbClass::Storage,
+            class: UsbClass::Storage(Medium::Empty),
             capability: UsbCapability::SuperSpeed,
+            position: UsbPosition::RootPort,
             link_kbps: 480_000
         }
     );
@@ -308,8 +323,44 @@ fn superspeed_capability_comes_from_the_bos_whatever_the_link() {
         DeviceKind::Usb {
             class: UsbClass::Other,
             capability: UsbCapability::Usb2,
+            position: UsbPosition::RootPort,
             link_kbps: 480_000
         }
+    );
+}
+
+#[test]
+fn a_drive_holds_a_medium_when_its_disk_has_sectors() {
+    let m = Machine::new();
+    m.usb_device("3-1", "Backup Stick", "00", "08", "480", false);
+    m.disk("3-1", "31277232");
+    m.usb_device("3-2", "SD Reader", "00", "08", "480", false);
+    m.disk("3-2", "0");
+    let obs = m.source().observe();
+    let class = |id| match obs.devices[&usb(id)].kind {
+        DeviceKind::Usb { class, .. } => class,
+        DeviceKind::Usb4(_) => panic!("{id} is not USB"),
+    };
+    assert_eq!(class("3-1"), UsbClass::Storage(Medium::Inserted));
+    assert_eq!(class("3-2"), UsbClass::Storage(Medium::Empty));
+}
+
+#[test]
+fn dock_card_names_its_link_not_its_empty_card_reader() {
+    let m = Machine::new();
+    let mut source = m.source();
+    let mut tracker = Tracker::new(source.observe(), Instant::now());
+    m.plug("port0");
+    m.usb_device("2-3", "Dock", "09", "09", "10000", true);
+    m.usb_device("2-3.4", "SD Reader", "00", "08", "480", false);
+    m.disk("2-3.4", "0");
+    let effects = tracker.observe(source.observe(), Instant::now());
+    let [Effect::Show { card, .. }] = effects.as_slice() else {
+        panic!("expected one card, got {effects:?}");
+    };
+    assert_eq!(
+        (card.headline.as_str(), card.lines.as_slice(), card.tone),
+        ("10 Gb/s", &["Dock".to_string()][..], Tone::Good)
     );
 }
 

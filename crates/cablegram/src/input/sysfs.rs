@@ -3,12 +3,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use usbeehive::{DeviceManager, Sysfs, ThunderboltRouter, UsbDevice};
 
-use crate::observation::{
-    Device, DeviceId, DeviceKind, Port, PortName, Usb4Link, UsbCapability, UsbClass,
+use crate::model::observation::{
+    Device, DeviceId, DeviceKind, Medium, Port, PortName, Usb4Link, UsbCapability, UsbClass,
+    UsbPosition,
 };
 
 /// USB class code for mass storage (usb.org "Defined Class Codes", 08h).
@@ -121,7 +122,7 @@ fn usb_devices(manager: &DeviceManager) -> BTreeMap<DeviceId, Device> {
             continue;
         }
         let linked = linked_port(&device.sysfs_path.join("port/connector"));
-        collect_usb(device, linked.as_ref(), &mut devices);
+        collect_usb(device, UsbPosition::RootPort, linked.as_ref(), &mut devices);
     }
     devices
 }
@@ -166,16 +167,17 @@ fn linked_port(link: &Path) -> Option<PortName> {
     Some(PortName(target.file_name()?.to_string_lossy().into_owned()))
 }
 
-/// Adds `device` and everything behind it.
+/// Adds `device`, found at `position`, and everything behind it.
 fn collect_usb(
     device: &UsbDevice,
+    position: UsbPosition,
     linked_port: Option<&PortName>,
     out: &mut BTreeMap<DeviceId, Device>,
 ) {
     for child in &device.children {
-        collect_usb(child, linked_port, out);
+        collect_usb(child, UsbPosition::BehindHub, linked_port, out);
     }
-    if let Some(found) = usb_device(device, linked_port) {
+    if let Some(found) = usb_device(device, position, linked_port) {
         let id = DeviceId::Usb {
             bus_port: device.bus_port.clone(),
         };
@@ -189,7 +191,11 @@ fn collect_usb(
 /// speed value it has no case for, and "12" for `USB_SPEED_UNKNOWN`
 /// (drivers/usb/core/sysfs.c, `speed_show`), which a configured device
 /// doesn't have.
-fn usb_device(device: &UsbDevice, linked_port: Option<&PortName>) -> Option<Device> {
+fn usb_device(
+    device: &UsbDevice,
+    position: UsbPosition,
+    linked_port: Option<&PortName>,
+) -> Option<Device> {
     let speed = fs::read_to_string(device.sysfs_path.join("speed")).ok()?;
     let link_kbps = attr::usb_speed_kbps(&speed)?;
     let class = if device
@@ -197,7 +203,7 @@ fn usb_device(device: &UsbDevice, linked_port: Option<&PortName>) -> Option<Devi
         .iter()
         .any(|i| i.class_code == MASS_STORAGE_CLASS)
     {
-        UsbClass::Storage
+        UsbClass::Storage(medium(device))
     } else {
         UsbClass::Other
     };
@@ -213,10 +219,48 @@ fn usb_device(device: &UsbDevice, linked_port: Option<&PortName>) -> Option<Devi
         kind: DeviceKind::Usb {
             class,
             capability: capability(device),
+            position,
             link_kbps,
         },
         linked_port: linked_port.cloned(),
     })
+}
+
+/// Whether a storage device holds a medium: a block device under one of
+/// its interfaces has a size above zero. usb-storage and uas register a SCSI
+/// host under the interface, and each logical unit's disk under it:
+/// `<interface>/hostH/targetH:C:T/H:C:T:L/block/sdX/size`, the size in
+/// 512-byte sectors (drivers/scsi/scsi_sysfs.c, block/genhd.c). A device
+/// still probing has no block device yet and counts as empty until the
+/// disk's `block` uevent brings the next reading.
+fn medium(device: &UsbDevice) -> Medium {
+    let interface_prefix = format!("{}:", device.bus_port);
+    let children = |dir: &Path, prefix: &str| -> Vec<PathBuf> {
+        fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with(prefix))
+            .map(|e| e.path())
+            .collect()
+    };
+    let inserted = children(&device.sysfs_path, &interface_prefix)
+        .iter()
+        .flat_map(|interface| children(interface, "host"))
+        .flat_map(|host| children(&host, "target"))
+        .flat_map(|target| children(&target, ""))
+        .flat_map(|unit| children(&unit.join("block"), ""))
+        .any(|disk| {
+            fs::read_to_string(disk.join("size"))
+                .ok()
+                .and_then(|size| attr::block_has_medium(&size))
+                .unwrap_or(false)
+        });
+    if inserted {
+        Medium::Inserted
+    } else {
+        Medium::Empty
+    }
 }
 
 /// Whether the device can run SuperSpeed: its Binary Object Store
@@ -270,13 +314,19 @@ fn display_name(candidates: &[&str], fallback: String) -> String {
 
 /// The kernel's sysfs attribute formats: text in, value out, no I/O.
 mod attr {
-    use crate::observation::Usb4Protocol;
+    use crate::model::observation::Usb4Protocol;
 
     /// A USB device's negotiated `speed`, printed in Mb/s: "480", "5000", or
     /// "1.5" for low speed (drivers/usb/core/sysfs.c, `speed_show`).
     pub fn usb_speed_kbps(text: &str) -> Option<u32> {
         let mbps = text.trim().parse::<f64>().ok()?;
         Some((mbps * 1000.0).round() as u32)
+    }
+
+    /// A block device's `size`, in 512-byte sectors (block/genhd.c,
+    /// `part_size_show`): above zero when it holds a medium.
+    pub fn block_has_medium(text: &str) -> Option<bool> {
+        Some(text.trim().parse::<u64>().ok()? > 0)
     }
 
     /// A USB4 router's `rx_speed`, per lane: "20.0 Gb/s"
@@ -326,6 +376,13 @@ mod attr {
             assert_eq!(usb_speed_kbps("1.5\n"), Some(1_500));
             assert_eq!(usb_speed_kbps("20000\n"), Some(20_000_000));
             assert_eq!(usb_speed_kbps("unknown\n"), None);
+        }
+
+        #[test]
+        fn block_size_says_whether_a_medium_is_in() {
+            assert_eq!(block_has_medium("31277232\n"), Some(true));
+            assert_eq!(block_has_medium("0\n"), Some(false));
+            assert_eq!(block_has_medium(""), None);
         }
 
         #[test]
