@@ -1,9 +1,36 @@
 //! The helper's logic, kept free of I/O so it runs without root or hardware
-//! in tests: which UCSI connector a Type-C port is, and how a power report
+//! in tests: whether the machine lets it run at all (debugfs mounted, no
+//! lockdown), which UCSI connector a Type-C port is, and how a power report
 //! is built from the firmware's answers. The UCSI transport is passed in.
 
 use cablegram_report::PortPower;
-use ucsi::{Command, Connector, ConnectorStatus, Pdo, PdoPage, PowerRole, Response, Supply};
+use ucsi::{
+    Command, Connector, ConnectorStatus, Contract, PdoPage, PowerRole, Response, SourcePdos, Supply,
+};
+
+/// Whether debugfs is mounted at `mount_point`, from the text of
+/// `/proc/self/mountinfo`: the fifth field is the mount point, and the
+/// first field after the ` - ` separator is the file system type
+/// (`proc(5)`).
+pub fn debugfs_mounted_at(mountinfo: &str, mount_point: &str) -> bool {
+    mountinfo.lines().any(|line| {
+        let Some((mount, fs)) = line.split_once(" - ") else {
+            return false;
+        };
+        mount.split(' ').nth(4) == Some(mount_point) && fs.split(' ').next() == Some("debugfs")
+    })
+}
+
+/// The kernel lockdown mode that blocks the helper, from the text of
+/// `/sys/kernel/security/lockdown` (e.g. `none [integrity] confidentiality`,
+/// the active mode in brackets). Both `integrity` and `confidentiality`
+/// refuse to open the UCSI `command` file: it is writable, and
+/// `LOCKDOWN_DEBUGFS` is an integrity reason (`debugfs_locked_down`,
+/// `fs/debugfs/file.c`; `enum lockdown_reason`, `include/linux/security.h`).
+pub fn blocking_lockdown(lockdown: &str) -> Option<&str> {
+    let active = lockdown.split_once('[')?.1.split_once(']')?.0;
+    (active != "none").then_some(active)
+}
 
 /// The UCSI connector whose firmware node is `port_node`, given the names of
 /// all ACPI child devices of the UCSI device.
@@ -16,7 +43,9 @@ use ucsi::{Command, Connector, ConnectorStatus, Pdo, PdoPage, PowerRole, Respons
 /// (`acpi_device_set_name`, `drivers/acpi/scan.c`), so sorting by that
 /// number restores the kernel's order. A child with a `_HID` gets its number
 /// from a separate counter, so its place in the order is unknown and this
-/// fails instead of guessing.
+/// fails instead of guessing. ACPI device names are unique across the
+/// `acpi` bus, so finding `port_node` among the names also shows it is a
+/// child of the UCSI device.
 pub fn ucsi_connector_for_node<'a>(
     port_node: &str,
     child_nodes: impl IntoIterator<Item = &'a str>,
@@ -57,6 +86,22 @@ pub enum SysfsPort {
     Plugged(PowerRole),
 }
 
+impl SysfsPort {
+    /// From whether the port has a partner and its active `power_role`.
+    /// The firmware's connected bit follows the partner (the device at the
+    /// other end), not a bare cable, so sysfs is compared on the same terms.
+    pub fn new(has_partner: bool, power_role: &str) -> Result<Self, String> {
+        if !has_partner {
+            return Ok(SysfsPort::Unplugged);
+        }
+        match power_role {
+            "sink" => Ok(SysfsPort::Plugged(PowerRole::Sink)),
+            "source" => Ok(SysfsPort::Plugged(PowerRole::Source)),
+            other => Err(format!("unexpected power_role {other:?}")),
+        }
+    }
+}
+
 /// Asks the firmware about one connector.
 ///
 /// The firmware's connected bit and power role must agree with sysfs. If
@@ -93,7 +138,7 @@ pub fn read_port_power<E: std::fmt::Display>(
     };
 
     let owner = role.source_pdo_owner();
-    let mut raw_pdos = Vec::new();
+    let mut source_pdos = Vec::new();
     let mut page = Some(PdoPage::First);
     while let Some(current) = page {
         let received = run(Command::SourcePdos {
@@ -101,16 +146,17 @@ pub fn read_port_power<E: std::fmt::Display>(
             owner,
             page: current,
         })?
-        .pdos();
+        .pdos(current);
         page = current.next(received.len());
-        raw_pdos.extend(received);
+        source_pdos.extend(received);
     }
 
-    let contract = ucsi::contract(&raw_pdos, rdo).map_err(|e| e.to_string())?;
+    let source_pdos = SourcePdos::new(source_pdos).map_err(|e| e.to_string())?;
+    let contract = Contract::negotiated(rdo, &source_pdos).map_err(|e| e.to_string())?;
     Ok(PortPower::Contract {
         role,
         contract,
-        source_pdos: raw_pdos.into_iter().map(Pdo::decode).collect(),
+        source_pdos,
     })
 }
 
@@ -118,6 +164,32 @@ pub fn read_port_power<E: std::fmt::Display>(
 mod tests {
     use super::*;
     use ucsi::PdoOwner;
+
+    #[test]
+    fn debugfs_mount_is_found_by_mount_point_and_type() {
+        let mounted = "102 43 0:8 / /sys/kernel/debug rw,nosuid shared:26 - debugfs debugfs rw\n";
+        assert!(debugfs_mounted_at(mounted, "/sys/kernel/debug"));
+        let tracefs_only = "103 43 0:9 / /sys/kernel/tracing rw - tracefs tracefs rw\n";
+        assert!(!debugfs_mounted_at(tracefs_only, "/sys/kernel/debug"));
+        let wrong_type = "104 43 0:10 / /sys/kernel/debug rw - tmpfs none rw\n";
+        assert!(!debugfs_mounted_at(wrong_type, "/sys/kernel/debug"));
+    }
+
+    #[test]
+    fn only_lockdown_none_lets_the_helper_run() {
+        assert_eq!(
+            blocking_lockdown("[none] integrity confidentiality\n"),
+            None
+        );
+        assert_eq!(
+            blocking_lockdown("none [integrity] confidentiality\n"),
+            Some("integrity")
+        );
+        assert_eq!(
+            blocking_lockdown("none integrity [confidentiality]\n"),
+            Some("confidentiality")
+        );
+    }
 
     #[test]
     fn connector_is_the_position_in_registration_order() {
@@ -208,7 +280,7 @@ mod tests {
         assert_eq!(role, PowerRole::Sink);
         assert_eq!(contract.power_mw(), 90_000);
         assert_eq!(contract.object_position, 4);
-        assert_eq!(source_pdos.len(), 4);
+        assert_eq!(source_pdos.as_slice().len(), 4);
         assert_eq!(
             sent,
             vec![
@@ -271,6 +343,16 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("mapped to the wrong connector"), "{err}");
+    }
+
+    #[test]
+    fn sysfs_port_follows_the_partner_and_its_role() {
+        assert_eq!(SysfsPort::new(false, "sink"), Ok(SysfsPort::Unplugged));
+        assert_eq!(
+            SysfsPort::new(true, "source"),
+            Ok(SysfsPort::Plugged(PowerRole::Source))
+        );
+        assert!(SysfsPort::new(true, "").is_err());
     }
 
     #[test]

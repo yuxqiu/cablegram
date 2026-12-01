@@ -1,7 +1,7 @@
 # cablegram
 
 cablegram shows a small card at the edge of the screen when you plug something
-into a USB-C port: how fast the link is, and how much power is flowing.
+into a USB-C port: how fast the link is, and the power the two sides agreed on.
 
 ![A USB4 display at 40 Gb/s charging at 90 W, and a USB stick stuck at 480 Mb/s](docs/cards.png)
 
@@ -38,13 +38,17 @@ side a port is on, it refuses to start and says which `sides` entry to add.
 
 ## Build from source
 
-You need Rust, `pkg-config`, libudev, GTK 4 and gtk4-layer-shell.
+You need Rust 1.89 or newer, `pkg-config`, libudev, GTK 4 and gtk4-layer-shell.
 
 ```sh
 cargo build --release
 sudo ./target/release/cablegram-powerd &    # optional: charging power
 ./target/release/cablegram --side port0=left --side port1=right
 ```
+
+Prebuilt binaries for x86_64 and aarch64 are attached to each GitHub
+release. They need GTK 4.12 or newer and gtk4-layer-shell installed (Ubuntu
+packages it from 24.10).
 
 ## Charging power needs a root helper
 

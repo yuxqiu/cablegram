@@ -69,7 +69,7 @@ So cable data stays off the card.
 
 ## Kernel lockdown
 
-With kernel lockdown on, debugfs refuses files that have any mode bit beyond read (`fs/debugfs/file.c`, `debugfs_locked_down`). The UCSI `command` file is mode 0200, so `cablegram-powerd` can't work under lockdown; each port's report then carries the write error. The test laptop runs without lockdown.
+With kernel lockdown on, debugfs refuses files that have any mode bit beyond read (`fs/debugfs/file.c`, `debugfs_locked_down`). The UCSI `command` file is mode 0200, so `cablegram-powerd` can't work under lockdown. It reads the active mode from `/sys/kernel/security/lockdown` and exits with status 2 before writing any report; only when that file is missing does each port's report carry the open error instead. The test laptop runs without lockdown.
 
 ## First real-plug run (2026-12-01)
 
@@ -88,6 +88,7 @@ Checked against Linux v6.18.65 (`drivers/usb/core/sysfs.c`, `drivers/usb/core/hu
 |---|---|---|
 | `speed` | The negotiated link speed in Mb/s, set from the hub port's status on reset (`hub.c`). The ABI doc calls it the "max speed", but the code shows the current link. | `1.5` Low, `12` Full (also printed for an unknown speed), `480` High, `5000` SuperSpeed, `10000` SuperSpeed+, `20000` Gen 2x2 |
 | `rx_lanes`, `tx_lanes` | Lanes in use | 1, or 2 for dual-lane USB 3.2 |
-| `version` | `bcdUSB` from the device descriptor: the version the device claims, not the link | e.g. ` 2.10`, ` 3.20` |
+| `version` | `bcdUSB` from the device descriptor of the mode the device runs in: a USB 3 device running at USB 2.0 reports ` 2.10` (USB 3.2 §9.6.1) | e.g. ` 2.10`, ` 3.20` |
+| `bos_descriptors` | The Binary Object Store: a SuperSpeed or SuperSpeedPlus capability in it lists what the device can do, whatever link it trained | binary |
 
-So the speed tells you the USB version a link runs at, and `version` tells you what the device could do. 10000 Mb/s is either Gen 2x1 or Gen 1x2; the lane count separates them. usbeehive's `LinkSpeed::label` calls 20 Gb/s "USB4", which is wrong for a plain USB device, so cablegram doesn't use it.
+So the speed tells you the USB version a link runs at, and the BOS tells you what the device could do; `version` can't, because it follows the mode the device runs in. 10000 Mb/s is either Gen 2x1 or Gen 1x2; the lane count separates them. usbeehive's `LinkSpeed::label` calls 20 Gb/s "USB4", which is wrong for a plain USB device, so cablegram doesn't use it.

@@ -10,9 +10,8 @@ use std::process::ExitCode;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use cablegram::observation::PortName;
-use cablegram::placement::{self, Side};
-use cablegram::sysfs_source::SysfsSource;
+use cablegram::observation::{PortName, Source};
+use cablegram::placement::{self, Side, SideError};
 use cablegram::tracker::{Effect, Tracker};
 use clap::Parser;
 use gtk4::{self as gtk, gio, glib, prelude::*};
@@ -44,54 +43,94 @@ fn parse_side(arg: &str) -> Result<(PortName, Side), String> {
 }
 
 struct App {
-    source: SysfsSource,
+    source: Source,
     tracker: Tracker,
+    /// The screen edge of every port present at startup.
+    sides: BTreeMap<PortName, Side>,
     overlay: ui::Overlay,
     refresh_pending: bool,
+    main_loop: glib::MainLoop,
+    /// Why the main loop was stopped, for `run` to return.
+    fatal: Option<String>,
     tick: Option<glib::SourceId>,
 }
+
+/// Why the popup stopped.
+enum Failure {
+    /// Restarting won't help until the setup changes: the Home Manager
+    /// service doesn't restart on `EXIT_CANNOT_RUN`.
+    CannotRun(String),
+    /// Anything else, which a restart may fix.
+    Stopped(String),
+}
+
+impl From<String> for Failure {
+    fn from(message: String) -> Self {
+        Failure::Stopped(message)
+    }
+}
+
+/// Exit status for `Failure::CannotRun`, as for cablegram-powerd.
+const EXIT_CANNOT_RUN: u8 = 2;
 
 fn main() -> ExitCode {
     match run(Args::parse()) {
         Ok(()) => ExitCode::SUCCESS,
-        Err(e) => {
+        Err(Failure::CannotRun(e)) => {
+            eprintln!("cablegram: {e}");
+            ExitCode::from(EXIT_CANNOT_RUN)
+        }
+        Err(Failure::Stopped(e)) => {
             eprintln!("cablegram: {e}");
             ExitCode::FAILURE
         }
     }
 }
 
-fn run(args: Args) -> Result<(), String> {
+fn run(args: Args) -> Result<(), Failure> {
     gtk::init().map_err(|e| format!("cannot start GTK: {e}"))?;
     if !gtk4_layer_shell::is_supported() {
-        return Err("the compositor does not support the layer-shell protocol \
-                    (GNOME doesn't; Sway, Hyprland, niri and KDE do)"
-            .into());
+        return Err(Failure::CannotRun(
+            "the compositor does not support the layer-shell protocol \
+             (GNOME doesn't; Sway, Hyprland, niri and KDE do)"
+                .into(),
+        ));
     }
 
-    let mut source = SysfsSource::new(&args.sysfs_root, &args.report_dir);
-    // A reading's time is taken before it starts, here as in `step`.
-    let read_at = Instant::now();
-    let initial = source.observe();
-    let firmware = initial
-        .ports
-        .iter()
-        .map(|(name, port)| (name.clone(), port.firmware_position.clone()))
-        .collect();
-    let overrides: BTreeMap<_, _> = args.sides.into_iter().collect();
-    let sides = placement::resolve_sides(&firmware, &overrides).map_err(|e| e.to_string())?;
-    let app = Rc::new(RefCell::new(App {
-        source,
-        tracker: Tracker::new(initial, read_at),
-        overlay: ui::Overlay::new(sides),
-        refresh_pending: false,
-        tick: None,
-    }));
-
+    // Subscribe before the first reading, so no change falls between them;
+    // events queue until the main loop runs.
     let mut watcher = Watcher::with_config(&WatcherConfig {
         subsystems: vec!["usb".into(), "typec".into(), "thunderbolt".into()],
     })
     .map_err(|e| format!("cannot watch udev: {e}"))?;
+    // The helper rewrites its reports after every power change; that is a
+    // reason to look again even without a uevent here.
+    let monitor = gio::File::for_path(&args.report_dir)
+        .monitor_directory(gio::FileMonitorFlags::NONE, gio::Cancellable::NONE)
+        .map_err(|e| format!("cannot watch {}: {e}", args.report_dir.display()))?;
+
+    let mut source = Source::new(&args.sysfs_root, &args.report_dir);
+    // A reading's time is taken before it starts, here as in `step`.
+    let read_at = Instant::now();
+    let (initial, firmware) = source.first_reading();
+    let overrides: BTreeMap<_, _> = args.sides.into_iter().collect();
+    let sides = placement::resolve_sides(&firmware, &overrides).map_err(|e| match e {
+        // Needs a `--side`; a restart reads the same firmware.
+        SideError::Unknown { .. } => Failure::CannotRun(e.to_string()),
+        // The port may still appear, once the Type-C driver has loaded.
+        SideError::NoSuchPort(_) => Failure::Stopped(e.to_string()),
+    })?;
+    let app = Rc::new(RefCell::new(App {
+        source,
+        tracker: Tracker::new(initial, read_at),
+        sides,
+        overlay: ui::Overlay::new(),
+        refresh_pending: false,
+        main_loop: glib::MainLoop::new(None, false),
+        fatal: None,
+        tick: None,
+    }));
+
     let on_uevent = app.clone();
     glib_unix::unix_fd_add_local(watcher.fd(), glib::IOCondition::IN, move |_, _| {
         watcher.drain();
@@ -99,17 +138,16 @@ fn run(args: Args) -> Result<(), String> {
         glib::ControlFlow::Continue
     });
 
-    // The helper rewrites its reports after every power change; that is a
-    // reason to look again even without a uevent here.
-    let monitor = gio::File::for_path(&args.report_dir)
-        .monitor_directory(gio::FileMonitorFlags::NONE, gio::Cancellable::NONE)
-        .map_err(|e| format!("cannot watch {}: {e}", args.report_dir.display()))?;
     let on_report = app.clone();
     monitor.connect_changed(move |_, _, _, _| schedule_refresh(&on_report));
 
     eprintln!("cablegram: ready");
-    glib::MainLoop::new(None, false).run();
-    Ok(())
+    let main_loop = app.borrow().main_loop.clone();
+    main_loop.run();
+    match app.borrow_mut().fatal.take() {
+        Some(error) => Err(Failure::Stopped(error)),
+        None => Ok(()),
+    }
 }
 
 fn schedule_refresh(app: &Rc<RefCell<App>>) {
@@ -121,6 +159,19 @@ fn schedule_refresh(app: &Rc<RefCell<App>>) {
         step(&app, |state, now| {
             state.refresh_pending = false;
             let observation = state.source.observe();
+            if let Some(port) = observation
+                .ports
+                .keys()
+                .find(|p| !state.sides.contains_key(*p))
+            {
+                // Sides are resolved once, at startup. Under the Home Manager
+                // service, the restart resolves them again with this port.
+                state.fatal = Some(format!(
+                    "{port} appeared after startup; exiting so a restart can place it"
+                ));
+                state.main_loop.quit();
+                return Vec::new();
+            }
             state.tracker.observe(observation, now)
         });
     });
@@ -135,9 +186,18 @@ fn step(app: &Rc<RefCell<App>>, decide: fn(&mut App, Instant) -> Vec<Effect>) {
     for effect in &effects {
         match effect {
             Effect::Show { port, card } => {
-                // One line per card shown, so the journal says what the user saw.
-                eprintln!("{}: {} | {}", port.0, card.headline, card.lines.join(" | "));
-                state.overlay.show(port, card);
+                // One line per card shown, so the journal says what the user
+                // saw: the headline, then each line under it after " | ".
+                let shown = std::iter::once(&card.headline)
+                    .chain(&card.lines)
+                    .map(String::as_str)
+                    .collect::<Vec<_>>()
+                    .join(" | ");
+                eprintln!("{port}: {shown}");
+                // Every port in a reading has a side: `schedule_refresh`
+                // exits on one that doesn't.
+                let side = state.sides[port];
+                state.overlay.show(port, side, card);
             }
             Effect::Hide { port } => state.overlay.hide(port),
         }
@@ -151,7 +211,7 @@ fn step(app: &Rc<RefCell<App>>, decide: fn(&mut App, Instant) -> Vec<Effect>) {
         // tick never runs before its deadline.
         let delay = Duration::from_millis(
             deadline
-                .saturating_duration_since(now)
+                .saturating_duration_since(Instant::now())
                 .as_micros()
                 .div_ceil(1000) as u64,
         );

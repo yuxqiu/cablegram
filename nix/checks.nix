@@ -1,6 +1,6 @@
-# `nix flake check`: build both packages (which runs their Cargo tests),
-# Clippy and rustdoc on the whole workspace with warnings denied, rustfmt,
-# and both modules, asserting on the generated services. This is what CI runs.
+# `nix flake check`: build both packages, run every crate's tests, Clippy and
+# rustdoc on the whole workspace with warnings denied, rustfmt, and both
+# modules, asserting on the generated services. This is what CI runs.
 {
   self,
   pkgs,
@@ -63,6 +63,10 @@ in
 {
   inherit (self.packages.${system}) cablegram-powerd cablegram;
 
+  # The package builds test only their own crate; this covers the library
+  # crates (`ucsi`, `cablegram-report`) too.
+  test = workspaceCheck "test" [ ] "cargo test --offline --locked --workspace";
+
   clippy = workspaceCheck "clippy" [
     pkgs.clippy
   ] "cargo clippy --offline --locked --workspace --all-targets -- --deny warnings";
@@ -111,5 +115,6 @@ in
     in
     assert popupService.Service.ExecStart == expected;
     assert popupService.Install.WantedBy == [ "graphical-session.target" ];
+    assert popupService.Service.RestartPreventExitStatus == 2;
     pkgs.runCommand "cablegram-home-manager-module" { } "touch $out";
 }

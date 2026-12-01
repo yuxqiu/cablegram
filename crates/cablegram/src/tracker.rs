@@ -9,8 +9,8 @@
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
-use crate::card::{self, Card, Phase};
-use crate::observation::{DeviceId, Observation, PortName, PowerReport};
+use crate::card::{Card, Phase, PowerReport};
+use crate::observation::{Device, DeviceId, Observation, PortName, Report};
 
 /// After this long the card stops saying "Detecting …" (CablePeek: `age > 3`).
 pub const SETTLE: Duration = Duration::from_secs(3);
@@ -29,22 +29,19 @@ pub const PLUG_LOOKBACK: Duration = Duration::from_secs(1);
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Effect {
     /// Show the card, or replace the one already shown for this port.
-    Show {
-        port: PortName,
-        card: Card,
-    },
-    Hide {
-        port: PortName,
-    },
+    Show { port: PortName, card: Card },
+    /// Fade out this port's card.
+    Hide { port: PortName },
 }
 
 pub struct Tracker {
-    last: Observation,
-    /// When `last` was read.
-    last_read_at: Instant,
+    /// The most recent reading.
+    latest: Observation,
+    /// When `latest` was taken.
+    read_at: Instant,
+    /// Every port with something plugged in; a missing port is unplugged.
     ports: BTreeMap<PortName, PortState>,
-    /// When each device that appeared after startup was first read.
-    appeared: BTreeMap<DeviceId, Instant>,
+    arrivals: Arrivals,
 }
 
 enum PortState {
@@ -53,30 +50,37 @@ enum PortState {
     Plugged(Plug),
 }
 
+/// One plug of a port, from the reading that first showed it plugged.
 struct Plug {
     at: Instant,
     /// The last reading that still showed the port unplugged. Power reports
     /// written before it describe whatever was plugged in earlier.
     unplugged_at: Instant,
-    shown: Option<ShownCard>,
+    card: CardState,
 }
 
-struct ShownCard {
-    card: Card,
-    /// `None` once the card has been hidden.
-    hide_at: Option<Instant>,
+/// What the user sees of a plug's card.
+enum CardState {
+    /// Only between registering the plug and the tick that follows.
+    NotShown,
+    Visible {
+        card: Card,
+        hide_at: Instant,
+    },
+    /// Faded out. The card is kept so that rendering the same card again
+    /// during the update window doesn't bring it back.
+    Hidden {
+        card: Card,
+    },
 }
 
-impl Plug {
-    fn updating(&self, now: Instant) -> bool {
-        now.duration_since(self.at) <= UPDATE_WINDOW
-    }
+/// When each present device was first read.
+struct Arrivals(BTreeMap<DeviceId, Arrival>);
 
-    /// Whether a device that appeared at `appeared` falls in this plug's
-    /// window: from `PLUG_LOOKBACK` before it to the end of its updates.
-    fn covers(&self, appeared: Instant) -> bool {
-        appeared + PLUG_LOOKBACK >= self.at && appeared <= self.at + UPDATE_WINDOW
-    }
+enum Arrival {
+    /// Present when the tracker started: belongs to no plug.
+    AtStartup,
+    At(Instant),
 }
 
 impl Tracker {
@@ -90,81 +94,38 @@ impl Tracker {
             .map(|(name, _)| (name.clone(), PortState::InUseAtStartup))
             .collect();
         Tracker {
-            last: initial,
-            last_read_at: read_at,
+            arrivals: Arrivals::at_startup(&initial.devices),
+            latest: initial,
+            read_at,
             ports,
-            appeared: BTreeMap::new(),
         }
     }
 
     /// Takes a new reading of the hardware, started at `now`.
-    pub fn observe(&mut self, observation: Observation, now: Instant) -> Vec<Effect> {
-        let mut effects = Vec::new();
-
-        self.ports.retain(|name, state| {
-            let still_plugged = observation.ports.get(name).is_some_and(|p| p.plugged);
-            let visible = matches!(state, PortState::Plugged(p) if p.shown.as_ref().is_some_and(|s| s.hide_at.is_some()));
-            if !still_plugged && visible {
-                effects.push(Effect::Hide { port: name.clone() });
-            }
-            still_plugged
-        });
-        for (name, port) in &observation.ports {
-            if port.plugged && !self.ports.contains_key(name) {
-                let plug = Plug {
-                    at: now,
-                    unplugged_at: self.last_read_at,
-                    shown: None,
-                };
-                self.ports.insert(name.clone(), PortState::Plugged(plug));
-            }
-        }
-
-        for id in observation.devices.keys() {
-            if !self.last.devices.contains_key(id) {
-                self.appeared.insert(id.clone(), now);
-            }
-        }
-        self.appeared
-            .retain(|id, _| observation.devices.contains_key(id));
-
-        self.last = observation;
-        self.last_read_at = now;
+    pub fn observe(&mut self, reading: Observation, now: Instant) -> Vec<Effect> {
+        let previous_read_at = std::mem::replace(&mut self.read_at, now);
+        let mut effects = self.forget_unplugged(&reading);
+        self.register_plugs(&reading, previous_read_at, now);
+        self.arrivals.update(&reading.devices, now);
+        self.latest = reading;
         effects.extend(self.tick(now));
         effects
     }
 
     /// Re-evaluates timing without new data: settling and hiding.
     pub fn tick(&mut self, now: Instant) -> Vec<Effect> {
-        let owners = self.device_owners();
+        let mut devices = devices_by_port(&self.latest.devices, &self.arrivals, &self.ports);
         let mut effects = Vec::new();
         for (name, state) in &mut self.ports {
             let PortState::Plugged(plug) = state else {
                 continue;
             };
-            if plug.updating(now) {
-                let devices = owners
-                    .iter()
-                    .filter(|(_, owner)| *owner == name)
-                    .map(|(id, _)| id);
-                let card = render(&self.last, name, plug, devices, now);
-                if plug.shown.as_ref().map(|s| &s.card) != Some(&card) {
-                    plug.shown = Some(ShownCard {
-                        card: card.clone(),
-                        hide_at: Some(now + VISIBLE_FOR),
-                    });
-                    effects.push(Effect::Show {
-                        port: name.clone(),
-                        card,
-                    });
-                }
-            }
-            if let Some(shown) = &mut plug.shown
-                && shown.hide_at.is_some_and(|t| t <= now)
-            {
-                shown.hide_at = None;
-                effects.push(Effect::Hide { port: name.clone() });
-            }
+            let rendered = plug.is_updating(now).then(|| {
+                let devices = devices.remove(name).unwrap_or_default();
+                let power = plug.power(self.latest.reports.as_ref(), name);
+                Card::new(&devices, power, plug.phase(now))
+            });
+            effects.extend(plug.advance(name, rendered, now));
         }
         effects
     }
@@ -174,94 +135,223 @@ impl Tracker {
     pub fn next_deadline(&self, now: Instant) -> Option<Instant> {
         self.ports
             .values()
-            .filter_map(|state| match state {
-                PortState::Plugged(plug) => Some(plug),
-                PortState::InUseAtStartup => None,
-            })
-            .flat_map(|plug| {
-                let hides = plug.shown.as_ref().and_then(|s| s.hide_at);
-                let settles = Some(plug.at + SETTLE).filter(|t| *t > now);
-                [hides, settles]
-            })
-            .flatten()
+            .filter_map(PortState::plug)
+            .filter_map(|plug| plug.next_deadline(now))
             .min()
     }
 
-    /// Each device's port. A device the kernel links to a Type-C port
-    /// belongs to that port. Otherwise it belongs to the latest plug whose
-    /// window covers the moment it appeared: most firmware gives no link
-    /// (docs/port-mapping.md, docs/DECISIONS.md).
-    fn device_owners(&self) -> BTreeMap<DeviceId, PortName> {
-        self.appeared
-            .iter()
-            .filter_map(|(id, appeared)| {
-                // `observe` keeps `appeared` a subset of `last.devices`.
-                let owner = match &self.last.devices[id].linked_port {
-                    Some(port) => self.is_open_plug(port).then(|| port.clone()),
-                    None => self.latest_plug_covering(*appeared),
-                }?;
-                Some((id.clone(), owner))
-            })
-            .collect()
+    /// Drops the ports `reading` shows unplugged, hiding their cards.
+    fn forget_unplugged(&mut self, reading: &Observation) -> Vec<Effect> {
+        let mut effects = Vec::new();
+        self.ports.retain(|name, state| {
+            let still_plugged = reading.ports.get(name).is_some_and(|p| p.plugged);
+            if !still_plugged && state.plug().is_some_and(|plug| plug.card.is_visible()) {
+                effects.push(Effect::Hide { port: name.clone() });
+            }
+            still_plugged
+        });
+        effects
     }
 
-    fn is_open_plug(&self, port: &PortName) -> bool {
-        matches!(self.ports.get(port), Some(PortState::Plugged(_)))
-    }
-
-    fn latest_plug_covering(&self, appeared: Instant) -> Option<PortName> {
-        self.ports
-            .iter()
-            .filter_map(|(name, state)| match state {
-                PortState::Plugged(plug) if plug.covers(appeared) => Some((plug.at, name)),
-                PortState::Plugged(_) | PortState::InUseAtStartup => None,
-            })
-            .max()
-            .map(|(_, name)| name.clone())
+    /// Starts a plug for each port `reading` shows newly plugged.
+    /// `unplugged_at` is the previous reading, the last that showed those
+    /// ports unplugged.
+    fn register_plugs(&mut self, reading: &Observation, unplugged_at: Instant, now: Instant) {
+        for (name, port) in &reading.ports {
+            if port.plugged && !self.ports.contains_key(name) {
+                let plug = Plug::new(now, unplugged_at);
+                self.ports.insert(name.clone(), PortState::Plugged(plug));
+            }
+        }
     }
 }
 
-fn render<'a>(
-    last: &Observation,
-    name: &PortName,
-    plug: &Plug,
-    devices: impl Iterator<Item = &'a DeviceId>,
-    now: Instant,
-) -> Card {
-    let devices: Vec<_> = devices.filter_map(|id| last.devices.get(id)).collect();
-    let phase = if now.duration_since(plug.at) < SETTLE {
-        Phase::Detecting
-    } else {
-        Phase::Settled
-    };
-    let power = match &last.reports {
-        None => PowerReport::HelperNotRunning,
-        // A report written before the last reading that showed the port
-        // unplugged describes whatever was plugged in earlier.
-        Some(reports) => match reports.get(name) {
-            Some(report) if report.written_at >= plug.unplugged_at => {
+/// Each plugged port's devices. A device the kernel links to a Type-C port
+/// belongs to that port. Otherwise it belongs to the latest plug whose
+/// window covers the moment it appeared: most firmware gives no link
+/// (docs/port-mapping.md, docs/DECISIONS.md). Takes the tracker's fields
+/// rather than the tracker, so `tick` can update the plugs afterwards.
+fn devices_by_port<'a>(
+    devices: &'a BTreeMap<DeviceId, Device>,
+    arrivals: &Arrivals,
+    ports: &BTreeMap<PortName, PortState>,
+) -> BTreeMap<PortName, Vec<&'a Device>> {
+    let plugs: Vec<(&PortName, &Plug)> = ports
+        .iter()
+        .filter_map(|(name, state)| Some((name, state.plug()?)))
+        .collect();
+    let mut by_port: BTreeMap<PortName, Vec<&Device>> = BTreeMap::new();
+    for (id, device) in devices {
+        let Some(appeared) = arrivals.after_startup(id) else {
+            continue;
+        };
+        let owner = match &device.linked_port {
+            Some(port) => ports
+                .get_key_value(port)
+                .filter(|(_, state)| state.plug().is_some())
+                .map(|(name, _)| name),
+            None => plugs
+                .iter()
+                .filter(|(_, plug)| plug.covers(appeared))
+                .max_by_key(|(_, plug)| plug.at)
+                .map(|(name, _)| *name),
+        };
+        if let Some(port) = owner {
+            by_port.entry(port.clone()).or_default().push(device);
+        }
+    }
+    by_port
+}
+
+impl PortState {
+    fn plug(&self) -> Option<&Plug> {
+        match self {
+            PortState::Plugged(plug) => Some(plug),
+            PortState::InUseAtStartup => None,
+        }
+    }
+}
+
+impl Plug {
+    fn new(at: Instant, unplugged_at: Instant) -> Self {
+        Plug {
+            at,
+            unplugged_at,
+            card: CardState::NotShown,
+        }
+    }
+
+    fn phase(&self, now: Instant) -> Phase {
+        if now.duration_since(self.at) < SETTLE {
+            Phase::Detecting
+        } else {
+            Phase::Settled
+        }
+    }
+
+    fn is_updating(&self, now: Instant) -> bool {
+        now.duration_since(self.at) <= UPDATE_WINDOW
+    }
+
+    /// Whether a device that appeared at `appeared` falls in this plug's
+    /// window: from `PLUG_LOOKBACK` before it to the end of its updates.
+    fn covers(&self, appeared: Instant) -> bool {
+        appeared + PLUG_LOOKBACK >= self.at && appeared <= self.at + UPDATE_WINDOW
+    }
+
+    /// What the helper says about this plug's power. A report written
+    /// before the last reading that showed the port unplugged describes
+    /// whatever was plugged in earlier.
+    fn power<'a>(
+        &self,
+        reports: Option<&'a BTreeMap<PortName, Report>>,
+        port: &PortName,
+    ) -> PowerReport<'a> {
+        let Some(reports) = reports else {
+            return PowerReport::HelperNotRunning;
+        };
+        match reports.get(port) {
+            Some(report) if report.written_at >= self.unplugged_at => {
                 PowerReport::Known(&report.power)
             }
             _ => PowerReport::Missing,
-        },
-    };
-    card::card(&devices, power, phase)
+        }
+    }
+
+    /// The card's hide time, or the settle time while it is ahead.
+    fn next_deadline(&self, now: Instant) -> Option<Instant> {
+        let settles = Some(self.at + SETTLE).filter(|t| *t > now);
+        [self.card.hide_at(), settles].into_iter().flatten().min()
+    }
+
+    /// Shows `rendered` if it differs from the card last shown, else hides
+    /// a visible card whose time is up. A shown card stays `VISIBLE_FOR`
+    /// from now, so one call never does both.
+    fn advance(&mut self, port: &PortName, rendered: Option<Card>, now: Instant) -> Option<Effect> {
+        if let Some(card) = rendered
+            && self.card.last_card() != Some(&card)
+        {
+            self.card = CardState::Visible {
+                card: card.clone(),
+                hide_at: now + VISIBLE_FOR,
+            };
+            return Some(Effect::Show {
+                port: port.clone(),
+                card,
+            });
+        }
+        if let CardState::Visible { card, hide_at } = &self.card
+            && *hide_at <= now
+        {
+            self.card = CardState::Hidden { card: card.clone() };
+            return Some(Effect::Hide { port: port.clone() });
+        }
+        None
+    }
+}
+
+impl CardState {
+    fn last_card(&self) -> Option<&Card> {
+        match self {
+            CardState::NotShown => None,
+            CardState::Visible { card, .. } | CardState::Hidden { card } => Some(card),
+        }
+    }
+
+    fn hide_at(&self) -> Option<Instant> {
+        match self {
+            CardState::Visible { hide_at, .. } => Some(*hide_at),
+            CardState::NotShown | CardState::Hidden { .. } => None,
+        }
+    }
+
+    fn is_visible(&self) -> bool {
+        matches!(self, CardState::Visible { .. })
+    }
+}
+
+impl Arrivals {
+    fn at_startup(devices: &BTreeMap<DeviceId, Device>) -> Self {
+        Arrivals(
+            devices
+                .keys()
+                .map(|id| (id.clone(), Arrival::AtStartup))
+                .collect(),
+        )
+    }
+
+    /// Records devices new in `devices` as appearing `now`, and forgets the
+    /// ones that are gone.
+    fn update(&mut self, devices: &BTreeMap<DeviceId, Device>, now: Instant) {
+        self.0.retain(|id, _| devices.contains_key(id));
+        for id in devices.keys() {
+            self.0.entry(id.clone()).or_insert(Arrival::At(now));
+        }
+    }
+
+    /// When a device that appeared after startup was first read.
+    fn after_startup(&self, id: &DeviceId) -> Option<Instant> {
+        match self.0.get(id)? {
+            Arrival::At(at) => Some(*at),
+            Arrival::AtStartup => None,
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::card::Tone;
-    use crate::observation::{Device, DeviceKind, Port, Report};
+    use crate::observation::{Device, DeviceKind, Port, Report, UsbCapability, UsbClass};
     use cablegram_report::PortPower;
-    use ucsi::{Contract, PowerRole};
+    use ucsi::{Contract, Pdo, PowerRole, SourcePdos};
 
     fn port(name: &str) -> PortName {
         PortName(name.into())
     }
 
     /// A reading with the given ports plugged and devices present.
-    fn reading(plugged: &[&str], devices: &[(&str, DeviceKind, u32)]) -> Observation {
+    fn reading(plugged: &[&str], devices: &[(&str, DeviceKind)]) -> Observation {
         let mut obs = Observation {
             reports: Some(BTreeMap::new()),
             ..Observation::default()
@@ -269,18 +359,19 @@ mod tests {
         for name in ["port0", "port1"] {
             let p = Port {
                 plugged: plugged.contains(&name),
-                firmware_position: None,
             };
             obs.ports.insert(port(name), p);
         }
-        for (id, kind, mbps) in devices {
+        for (id, kind) in devices {
             let d = Device {
                 name: id.to_string(),
                 kind: *kind,
-                link_kbps: mbps * 1000,
                 linked_port: None,
             };
-            obs.devices.insert(DeviceId(id.to_string()), d);
+            let id = DeviceId::Usb {
+                bus_port: id.to_string(),
+            };
+            obs.devices.insert(id, d);
         }
         obs
     }
@@ -299,7 +390,11 @@ mod tests {
                 voltage_mv: 20_000,
                 current_ma,
             },
-            source_pdos: Vec::new(),
+            source_pdos: SourcePdos::new(vec![Pdo::Fixed {
+                voltage_mv: 5_000,
+                max_current_ma: 3_000,
+            }])
+            .unwrap(),
         };
         obs.reports
             .get_or_insert_default()
@@ -331,7 +426,14 @@ mod tests {
         Duration::from_millis(n)
     }
 
-    const DRIVE: (&str, DeviceKind, u32) = ("drive", DeviceKind::UsbStorage, 10_000);
+    const DRIVE: (&str, DeviceKind) = (
+        "2-1",
+        DeviceKind::Usb {
+            class: UsbClass::Storage,
+            capability: UsbCapability::SuperSpeed,
+            link_kbps: 10_000_000,
+        },
+    );
 
     #[test]
     fn ports_in_use_at_startup_get_no_card() {
@@ -425,7 +527,14 @@ mod tests {
     #[test]
     fn devices_present_long_before_the_plug_are_not_attributed() {
         let t0 = Instant::now();
-        let webcam = ("webcam", DeviceKind::Usb, 480);
+        let webcam = (
+            "2-2",
+            DeviceKind::Usb {
+                class: UsbClass::Other,
+                capability: UsbCapability::Usb2,
+                link_kbps: 480_000,
+            },
+        );
         let mut tracker = Tracker::new(reading(&[], &[]), t0);
         tracker.observe(reading(&[], &[webcam]), t0);
         let effects = tracker.observe(reading(&["port0"], &[webcam]), t0 + PLUG_LOOKBACK + ms(1));
@@ -480,7 +589,9 @@ mod tests {
         let mut tracker = Tracker::new(reading(&[], &[]), t0);
         let mut obs = reading(&["port0", "port1"], &[DRIVE]);
         obs.devices
-            .get_mut(&DeviceId("drive".into()))
+            .get_mut(&DeviceId::Usb {
+                bus_port: "2-1".into(),
+            })
             .unwrap()
             .linked_port = Some(port("port0"));
         // Both plugged in the same reading: timing alone can't separate them.

@@ -3,6 +3,7 @@ name = "cablegram-powerd"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+rust-version.workspace = true
 description = "Root helper: reads USB-PD charger profiles through UCSI debugfs and publishes them as JSON under /run"
 publish = false
 

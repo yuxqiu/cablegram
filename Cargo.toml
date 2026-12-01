@@ -6,3 +6,6 @@ members = ["crates/*"]
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
+# std::fs::File::lock is stable from Rust 1.89.0 (library/std/src/fs.rs,
+# `#[stable(feature = "file_lock", since = "1.89.0")]`).
+rust-version = "1.89"

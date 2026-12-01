@@ -79,7 +79,7 @@ Replaces "Devices that appear up to 1 s before a plug count for it".
 
 Clarifies "Report files are named after their port…".
 
-The rule compares a report's modification time with the popup's last reading that showed the port unplugged. File systems stamp new files from a coarse clock (tmpfs: the last timer tick, 1–4 ms), so a report written within a few ms after a reading can carry a time before it. Real reports come at least the helper's 500 ms debounce after a plug, so this only bit the fixture tests, which now set the file time explicitly. A report whose time can't be placed on the monotonic clock (future time, or older than the clock) counts as missing until the helper rewrites it.
+The rule compares a report's modification time with the popup's last reading that showed the port unplugged. File systems stamp new files from a coarse clock (tmpfs: the last timer tick, 1–4 ms), so a report written within a few ms after a reading can carry a time before it. Real reports come at least the helper's 500 ms debounce after a plug, so this only bit the fixture tests, which now set the file time explicitly. A report whose file time is in the future counts as missing until the helper rewrites it. A very old one is placed before every plug, so it counts as missing too.
 
 ## 2026-12-01: cablegram-powerd exits with status 2 when it can't run at all
 
@@ -117,7 +117,7 @@ Extends "A device belongs to the latest plug whose window covers its appearance"
 
 ## 2026-12-01: No EPR or AVS support for now
 
-**What:** `ucsi` decodes fixed, battery, variable and PPS profiles. EPR (28–48 V) and AVS profiles decode as `OtherAugmented`, and a contract on an AVS profile becomes a helper error, which the card shows as "No data".
+**What:** `ucsi` decodes fixed, battery, variable and PPS profiles. The helper never reads EPR (28–48 V) profiles: the kernel's `GET_PDOS` returns standard-range ones only. An EPR contract (object position 8–13, read from the RDO's 4-bit field) therefore points past them and becomes a helper error, as does a contract on an AVS profile (decoded as `OtherAugmented`), which the card shows as "No data".
 
 **Why:**
 - The kernel's UCSI `GET_PDOS` reads at most 7 standard-range profiles (`PDO_MAX_OBJECTS`), with no way to ask for EPR ones.
@@ -162,7 +162,81 @@ Replaces "'Plugged in' means a Type-C partner is present, in both processes".
 
 **Why:**
 - The two checks answer different questions, which happen to have the same answer under Type-C's definition of attached. The helper compares sysfs with the UCSI connected bit, which follows the partner. The popup decides whether a card opens, and a bare cable shouldn't open one.
-- The bug the shared function fixed (a card for a bare cable) is a popup bug on its own. `cable_without_partner_is_not_a_plug` (`crates/cablegram/tests/sysfs_source.rs`) catches it. A shared function didn't: changing it to `is_connected()` would have broken both sides without a failing test.
+- The bug the shared function fixed (a card for a bare cable) is a popup bug on its own. `cable_without_partner_is_not_a_plug` (`crates/cablegram/tests/source.rs`) catches it. A shared function didn't: changing it to `is_connected()` would have broken both sides without a failing test.
 - A file-format crate shouldn't change when usbeehive's sysfs model does.
 
 **Rejected:** Keeping the shared function, in the report crate or a crate of its own.
+
+## 2026-12-01: cablegram-powerd checks for debugfs and lockdown before it starts
+
+Refines "cablegram-powerd exits with status 2 when it can't run at all".
+
+**What:** Before its first reading, the helper exits with status 2 if debugfs isn't mounted at `/sys/kernel/debug` (from `/proc/self/mountinfo`), if `/sys/kernel/security/lockdown` names an active mode other than `none`, or if it can't list `/sys/kernel/debug`.
+
+**Why:** Listing `/sys/kernel/debug` alone detected neither case the entry named. The directory is a sysfs mount point that is readable without debugfs mounted, and lockdown refuses to open writable debugfs files (`debugfs_locked_down`, `fs/debugfs/file.c`), not to list them. `LOCKDOWN_DEBUGFS` is an integrity reason (`include/linux/security.h`), so both `integrity` and `confidentiality` block the helper.
+
+**Limit:** Without the lockdown file (no lockdown LSM, or securityfs not mounted), lockdown is taken as off. If it is on after all, each port's report carries the open error.
+
+## 2026-12-01: The popup exits when a port appears after startup
+
+**What:** If a reading contains a Type-C port that has no screen side (it appeared after startup), the popup exits with status 1. The Home Manager service restarts it, and the restart resolves sides again, now including that port.
+
+**Why:** It used to drop the cards of such a port and keep running, so with firmware-provided sides a session that started before the Type-C driver never showed a card. Sides are resolved once because a missing side must fail loudly at startup with the `--side` hint (`placement::resolve_sides`).
+
+**Rejected:** Resolving sides again while running: a port without a firmware side would then need its own error path while running, a second home for the placement rule.
+
+## 2026-12-01: Cards show facts the headline doesn't, built as facts then wording
+
+Replaces the copy-time line from CablePeek (`realMBs`).
+
+**What:**
+- The card no longer shows "100 GB in about …". That was the link speed divided by a constant, so it told the user nothing the headline didn't.
+- New facts, each shown only when there is data for it:
+  - A device that declares USB 3 (bcdUSB, the `version` attribute) on a link below SuperSpeed: "USB 3 drive on a USB 2.0 link", in orange. Something between the two holds it back, usually the cable. The card doesn't guess what.
+  - Charger headroom: "Charging at 60 W, charger up to 100 W", when the charger's best fixed profile is above the contract.
+  - For USB4 links, the protocol (from the host USB4 port's `link`: `usb4` or `tbt`) and the lanes: "USB4 · 2 × 20 Gb/s".
+- `CardFacts::new` decides what is true: the device, at most one link fact and at most one power fact. `CardFacts::render` words it: the device and its link, then the power on its own line. Parts are joined with " · " into lines of at most 44 characters, breaking only between facts, so no fact is split across lines (the user's request). Only a single fact longer than a line, such as a long device name, wraps inside itself, in the label.
+
+**Why:** The user found the copy time not useful and asked for information a user can act on. All three facts come from data the kernel or the helper already reports. bcdUSB says whether a device can run SuperSpeed but not which SuperSpeed rate it reaches, so the card claims only the USB 3 vs USB 2 difference.
+
+**Rejected:**
+- Device count behind a dock: only as good as device attribution.
+- DisplayPort alt mode: the test laptop's UCSI firmware lists no alt modes.
+
+## 2026-12-01: "USB 3 device on a USB 2.0 link" reads the BOS, not bcdUSB
+
+Corrects "Cards show facts the headline doesn't…", whose premise was wrong.
+
+**What:** A device counts as SuperSpeed-capable when its Binary Object Store (`bos_descriptors`, decoded by usbeehive) has a SuperSpeed capability listing Gen 1, or a SuperSpeedPlus capability. Its bcdUSB (`version`) is no longer read.
+
+**Why:** A USB 3 device running in a USB 2.0 mode must report bcdUSB 2.10 (USB 3.2 §9.6.1; earlier USB 3.0 §9.2.6.6), so bcdUSB can't show it is held back. That is exactly the case the fact exists for, so with bcdUSB it would almost never have fired. The BOS capabilities list what the device supports whatever link it trained. Plenty of USB 2.0 devices publish a BOS too (USB 2.1 devices, such as the test laptop's camera), so the check is for a SuperSpeed capability, not for a BOS. A device whose BOS the kernel skips (`USB_QUIRK_NO_BOS`) counts as USB 2.0: no claim, rather than a wrong one. Found by a fresh thermo review.
+
+## 2026-12-01: The card's USB4 facts describe the router at the other end of the cable
+
+**What:** Only routers one hop from a host router (a route with a single byte) become devices. Routers further down a daisy chain are left out.
+
+**Why:** The protocol comes from the host's `usb4_portN/link`, which describes the first hop. The speed and lanes came from the fastest router anywhere in the chain. Behind a USB4 dock, a Thunderbolt 3 device could therefore show "USB4" with the dock's lanes. The card describes the cable's link, and the first hop is that link.
+
+## 2026-12-01: The popup exits with status 2 when a restart can't help
+
+**What:** The popup exits with status 2 when the compositor has no layer-shell support, or when a port has no side (neither firmware nor `--side` gives one). The Home Manager service sets `RestartPreventExitStatus=2`. A `--side` naming a port that doesn't exist yet still exits 1, and so does a port appearing after startup: both can resolve on restart.
+
+**Why:** It is the same reasoning as "cablegram-powerd exits with status 2 when it can't run at all". Otherwise, on GNOME or with a missing `sides` entry, the service logs the same line every 5 s for the whole session.
+
+## 2026-12-01: A source's PDOs are checked against USB-PD's order before use
+
+**What:** After reading a source's PDOs, the helper checks them against the order every USB-PD source sends them in. The first is vSafe5V fixed; types go Fixed, Battery, Variable, then augmented; fixed voltages rise; battery and variable minimum voltages, and PPS maximum voltages, don't fall and don't repeat. A list that breaks a rule becomes a helper error, which the card shows as "No data". The check lives in `ucsi::SourcePdos::new`, the only way to build the list a contract and a report take, so the popup checks a report it reads as well. The rules are the kernel's own (`tcpm_caps_err`, drivers/usb/typec/tcpm/tcpm.c), which quote the spec. A response page also keeps at most the PDOs it asked for.
+
+**Why:** debugfs gives the 16-byte response but not its length (the CCI data length, which the kernel's own `GET_PDOS` path uses). The helper therefore ends the list at the first trailing zero word. On firmware that leaves earlier bytes in its buffer past the length, such as a previous `GET_CONNECTOR_STATUS`, a leftover word could pass as an extra PDO and inflate "charger up to …". The ordering rules turn most such words into an error instead of a wrong number.
+
+**Limit:** A leftover word that happens to fit the order (for example, a fixed supply above the last real one) still passes. The test laptop's firmware zero-fills, so this is unverified on hardware that doesn't. The exact fix needs the length, which debugfs doesn't expose.
+
+**Rejected:** One PDO per `GET_PDOS` command. Without the length, a page past the end of the list can still hold an earlier word, so it has the same problem with five more commands.
+
+## 2026-12-01: "Charging at 90 W" names the agreed contract
+
+**What:** The card says "Charging at 90 W" for a 90 W USB-PD contract. The README describes it as the power the two sides agreed on.
+
+**Why:** The user chose the wording. The figure is the contract (the source's voltage times the current the laptop requested), not a measured draw: with a full battery the laptop may take far less. No measured value is available from UCSI firmware without the PDO-details feature (docs/hardware-findings.md).
+
+**Rejected:** "Charging up to 90 W" and "90 W contract": more exact, but the user preferred the plain wording.

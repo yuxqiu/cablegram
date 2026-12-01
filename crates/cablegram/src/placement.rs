@@ -6,7 +6,7 @@ use std::str::FromStr;
 
 use crate::observation::PortName;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Side {
     Left,
     Right,
@@ -40,7 +40,7 @@ impl fmt::Display for SideError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             SideError::Unknown {
-                port: PortName(port),
+                port,
                 firmware_says,
             } => {
                 match firmware_says {
@@ -49,9 +49,13 @@ impl fmt::Display for SideError {
                     }
                     None => write!(f, "{port}: firmware gives no physical_location")?,
                 }
-                write!(f, "; pass --side {port}=left or --side {port}=right")
+                write!(
+                    f,
+                    "; pass --side {port}=left or --side {port}=right \
+                     (Home Manager: services.cablegram.sides.{port})"
+                )
             }
-            SideError::NoSuchPort(PortName(port)) => {
+            SideError::NoSuchPort(port) => {
                 write!(f, "--side {port}: there is no /sys/class/typec/{port}")
             }
         }
@@ -113,7 +117,8 @@ mod tests {
             resolve_sides(&firmware(&[("port0", Some("center"))]), &BTreeMap::new()).unwrap_err();
         assert_eq!(
             err.to_string(),
-            "port0: firmware gives horizontal_position \"center\"; pass --side port0=left or --side port0=right"
+            "port0: firmware gives horizontal_position \"center\"; pass --side port0=left \
+             or --side port0=right (Home Manager: services.cablegram.sides.port0)"
         );
     }
 

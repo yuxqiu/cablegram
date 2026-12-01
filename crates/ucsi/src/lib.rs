@@ -145,15 +145,20 @@ impl Response {
         u32::from_le_bytes(self.0[index * 4..index * 4 + 4].try_into().unwrap())
     }
 
-    /// The PDOs in a `GET_PDOS` response. The response carries no count, so
-    /// trailing zero words are taken as absent: a zero PDO would be a fixed
-    /// supply of 0 V, which no source advertises.
-    pub fn pdos(&self) -> Vec<u32> {
-        let mut words: Vec<u32> = (0..self.0.len() / 4).map(|i| self.word(i)).collect();
+    /// The PDOs in a `GET_PDOS` response for `page`. At most the page's
+    /// count is taken: the words past it are whatever the firmware left in
+    /// its buffer. The response carries no count of its own, so trailing
+    /// zero words are taken as absent: a zero PDO would be a fixed supply of
+    /// 0 V, which no source advertises.
+    pub fn pdos(&self, page: PdoPage) -> Vec<Pdo> {
+        let available = self.0.len() / 4;
+        let mut words: Vec<u32> = (0..available.min(page.capacity()))
+            .map(|i| self.word(i))
+            .collect();
         while words.last() == Some(&0) {
             words.pop();
         }
-        words
+        words.into_iter().map(Pdo::decode).collect()
     }
 
     pub fn connector_status(&self) -> ConnectorStatus {
@@ -262,7 +267,31 @@ pub enum Pdo {
 }
 
 impl Pdo {
-    pub fn decode(raw: u32) -> Self {
+    /// The most power a fixed supply offers. A source's fixed supplies
+    /// carry its full power rating at their voltages; other types are
+    /// ranges and return `None`.
+    pub fn fixed_power_mw(&self) -> Option<u32> {
+        match *self {
+            Pdo::Fixed {
+                voltage_mv,
+                max_current_ma,
+            } => Some(power_mw(voltage_mv, max_current_ma)),
+            _ => None,
+        }
+    }
+
+    /// The PDO type's place in a source's list: the type field's value
+    /// (pd.h: `PDO_TYPE_FIXED` 0, `BATT` 1, `VAR` 2, `APDO` 3).
+    fn type_rank(&self) -> u8 {
+        match self {
+            Pdo::Fixed { .. } => 0,
+            Pdo::Battery { .. } => 1,
+            Pdo::Variable { .. } => 2,
+            Pdo::Pps { .. } | Pdo::OtherAugmented { .. } => 3,
+        }
+    }
+
+    fn decode(raw: u32) -> Self {
         let field = |shift: u32, mask: u32| (raw >> shift) & mask;
         // pd.h: PDO_TYPE_SHIFT 30; PDO_VOLT_MASK, PDO_CURR_MASK, PDO_PWR_MASK
         // are all 0x3ff; voltages in 50 mV, currents in 10 mA, power in 250 mW.
@@ -303,10 +332,177 @@ pub struct Contract {
 }
 
 impl Contract {
-    pub fn power_mw(&self) -> u32 {
-        // mV × mA = µW.
-        ((u64::from(self.voltage_mv) * u64::from(self.current_ma)) / 1000) as u32
+    /// The contract the sink's RDO selects from the source's PDOs.
+    pub fn negotiated(rdo: u32, source_pdos: &SourcePdos) -> Result<Self, ContractError> {
+        let source_pdos = source_pdos.as_slice();
+        // Bits 31..28 (USB PD 3.1 and later; pd.h's RDO_OBJ_POS_MASK 0x7 is
+        // PD 3.0, where bit 31 is reserved and zero). EPR positions 8-13
+        // then exceed the standard-range PDOs `GET_PDOS` returns and fail as
+        // `NoSuchPdo`, instead of wrapping onto a standard-range PDO.
+        let object_position = ((rdo >> 28) & 0xf) as u8;
+        let index = usize::from(object_position)
+            .checked_sub(1)
+            .filter(|i| *i < source_pdos.len())
+            .ok_or(ContractError::NoSuchPdo {
+                object_position,
+                pdo_count: source_pdos.len(),
+            })?;
+        let (voltage_mv, current_ma) = match source_pdos[index] {
+            // pd.h: RDO_FIXED_OP_CURR_SHIFT 10, 10 mA units.
+            Pdo::Fixed { voltage_mv, .. } => (voltage_mv, ((rdo >> 10) & 0x3ff) * 10),
+            // pd.h: RDO_PROG_VOLT_SHIFT 9 (mask 0x7ff, 20 mV units),
+            // RDO_PROG_CURR_SHIFT 0 (mask 0x7f, 50 mA units).
+            Pdo::Pps { .. } => (((rdo >> 9) & 0x7ff) * 20, (rdo & 0x7f) * 50),
+            other => return Err(ContractError::VoltageNotDetermined(other)),
+        };
+        Ok(Self {
+            object_position,
+            voltage_mv,
+            current_ma,
+        })
     }
+
+    pub fn power_mw(&self) -> u32 {
+        power_mw(self.voltage_mv, self.current_ma)
+    }
+}
+
+/// mV × mA = µW, in mW.
+fn power_mw(voltage_mv: u32, current_ma: u32) -> u32 {
+    ((u64::from(voltage_mv) * u64::from(current_ma)) / 1000) as u32
+}
+
+/// A rule of USB-PD source capabilities that a PDO list breaks. Every
+/// source sends its PDOs in this order, and the kernel rejects lists that
+/// don't (`tcpm_caps_err`, drivers/usb/typec/tcpm/tcpm.c, quoting the
+/// spec). debugfs doesn't give the response's length, so a word the
+/// firmware left in its buffer can look like an extra PDO; these rules turn
+/// most such words into an error rather than a wrong wattage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PdoListError {
+    /// "The vSafe5V Fixed Supply Object Shall always be the first object."
+    NoVSafe5VFirst,
+    /// Types go Fixed, Battery, Variable, then augmented. `position` is
+    /// 1-based, like an RDO's object position.
+    TypeOutOfOrder { position: usize },
+    /// Fixed supplies rise in voltage.
+    FixedNotRising { position: usize },
+    /// Battery and variable supplies don't fall in minimum voltage, and
+    /// don't repeat a voltage range.
+    RangeNotRising { position: usize },
+    /// PPS supplies don't fall in maximum voltage, and don't repeat.
+    PpsNotRising { position: usize },
+}
+
+impl fmt::Display for PdoListError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (rule, position) = match self {
+            PdoListError::NoVSafe5VFirst => {
+                return f.write_str("the source's PDOs don't start with 5 V");
+            }
+            PdoListError::TypeOutOfOrder { position } => ("type order", position),
+            PdoListError::FixedNotRising { position } => ("rising fixed voltages", position),
+            PdoListError::RangeNotRising { position } => ("rising voltage ranges", position),
+            PdoListError::PpsNotRising { position } => ("rising PPS voltages", position),
+        };
+        write!(f, "the source's PDO {position} breaks USB-PD's {rule}")
+    }
+}
+
+/// A source's PDOs, in the order every USB-PD source sends them
+/// (`PdoListError`). `SourcePdos::new` is the only way to build one, and it
+/// checks the order, so a contract and a report only ever see a checked
+/// list; reading one from JSON checks it too.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "Vec<Pdo>", into = "Vec<Pdo>")]
+pub struct SourcePdos(Vec<Pdo>);
+
+impl SourcePdos {
+    pub fn new(pdos: Vec<Pdo>) -> Result<Self, PdoListError> {
+        check_order(&pdos)?;
+        Ok(SourcePdos(pdos))
+    }
+
+    pub fn as_slice(&self) -> &[Pdo] {
+        &self.0
+    }
+}
+
+impl TryFrom<Vec<Pdo>> for SourcePdos {
+    type Error = PdoListError;
+
+    fn try_from(pdos: Vec<Pdo>) -> Result<Self, PdoListError> {
+        SourcePdos::new(pdos)
+    }
+}
+
+impl From<SourcePdos> for Vec<Pdo> {
+    fn from(pdos: SourcePdos) -> Self {
+        pdos.0
+    }
+}
+
+fn check_order(pdos: &[Pdo]) -> Result<(), PdoListError> {
+    match pdos.first() {
+        Some(Pdo::Fixed {
+            voltage_mv: 5_000, ..
+        }) => {}
+        _ => return Err(PdoListError::NoVSafe5VFirst),
+    }
+    for (i, pair) in pdos.windows(2).enumerate() {
+        let position = i + 2;
+        let (previous, current) = (&pair[0], &pair[1]);
+        if current.type_rank() < previous.type_rank() {
+            return Err(PdoListError::TypeOutOfOrder { position });
+        }
+        match (previous, current) {
+            (Pdo::Fixed { voltage_mv: a, .. }, Pdo::Fixed { voltage_mv: b, .. }) if b <= a => {
+                return Err(PdoListError::FixedNotRising { position });
+            }
+            (
+                Pdo::Battery {
+                    min_voltage_mv: min_a,
+                    max_voltage_mv: max_a,
+                    ..
+                }
+                | Pdo::Variable {
+                    min_voltage_mv: min_a,
+                    max_voltage_mv: max_a,
+                    ..
+                },
+                Pdo::Battery {
+                    min_voltage_mv: min_b,
+                    max_voltage_mv: max_b,
+                    ..
+                }
+                | Pdo::Variable {
+                    min_voltage_mv: min_b,
+                    max_voltage_mv: max_b,
+                    ..
+                },
+            ) if current.type_rank() == previous.type_rank()
+                && (min_b < min_a || (min_b == min_a && max_b == max_a)) =>
+            {
+                return Err(PdoListError::RangeNotRising { position });
+            }
+            (
+                Pdo::Pps {
+                    min_voltage_mv: min_a,
+                    max_voltage_mv: max_a,
+                    max_current_ma: current_a,
+                },
+                Pdo::Pps {
+                    min_voltage_mv: min_b,
+                    max_voltage_mv: max_b,
+                    max_current_ma: current_b,
+                },
+            ) if max_b < max_a || (min_b == min_a && max_b == max_a && current_b == current_a) => {
+                return Err(PdoListError::PpsNotRising { position });
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -339,32 +535,6 @@ impl fmt::Display for ContractError {
             }
         }
     }
-}
-
-/// Combines the source's PDOs with the sink's RDO.
-pub fn contract(source_pdos: &[u32], rdo: u32) -> Result<Contract, ContractError> {
-    // pd.h: RDO_OBJ_POS_SHIFT 28, RDO_OBJ_POS_MASK 0x7.
-    let object_position = ((rdo >> 28) & 0x7) as u8;
-    let index = usize::from(object_position)
-        .checked_sub(1)
-        .filter(|i| *i < source_pdos.len())
-        .ok_or(ContractError::NoSuchPdo {
-            object_position,
-            pdo_count: source_pdos.len(),
-        })?;
-    let (voltage_mv, current_ma) = match Pdo::decode(source_pdos[index]) {
-        // pd.h: RDO_FIXED_OP_CURR_SHIFT 10, 10 mA units.
-        Pdo::Fixed { voltage_mv, .. } => (voltage_mv, ((rdo >> 10) & 0x3ff) * 10),
-        // pd.h: RDO_PROG_VOLT_SHIFT 9 (mask 0x7ff, 20 mV units),
-        // RDO_PROG_CURR_SHIFT 0 (mask 0x7f, 50 mA units).
-        Pdo::Pps { .. } => (((rdo >> 9) & 0x7ff) * 20, (rdo & 0x7f) * 50),
-        other => return Err(ContractError::VoltageNotDetermined(other)),
-    };
-    Ok(Contract {
-        object_position,
-        voltage_mv,
-        current_ma,
-    })
 }
 
 #[cfg(test)]
@@ -427,12 +597,7 @@ mod tests {
 
     #[test]
     fn decodes_captured_pdos() {
-        let pdos: Vec<Pdo> = Response::parse(CAPTURED_PDOS)
-            .unwrap()
-            .pdos()
-            .into_iter()
-            .map(Pdo::decode)
-            .collect();
+        let pdos: Vec<Pdo> = Response::parse(CAPTURED_PDOS).unwrap().pdos(PdoPage::First);
         let fixed = |v, a| Pdo::Fixed {
             voltage_mv: v,
             max_current_ma: a,
@@ -449,9 +614,65 @@ mod tests {
     }
 
     #[test]
+    fn second_page_keeps_only_the_three_pdos_it_asked_for() {
+        // A fourth word left in the firmware's buffer is not a PDO.
+        let r = Response::parse("0x2f81912c0004b12c0002d12c0001912c\n").unwrap();
+        let expected: Vec<Pdo> = [0x0001912c, 0x0002d12c, 0x0004b12c]
+            .into_iter()
+            .map(Pdo::decode)
+            .collect();
+        assert_eq!(r.pdos(PdoPage::Second), expected);
+        assert_eq!(r.pdos(PdoPage::First).len(), 4);
+    }
+
+    #[test]
+    fn captured_pdos_follow_the_source_order() {
+        let pdos = Response::parse(CAPTURED_PDOS).unwrap().pdos(PdoPage::First);
+        assert!(SourcePdos::new(pdos).is_ok());
+    }
+
+    #[test]
+    fn pdo_lists_that_break_the_source_order_are_errors() {
+        let fixed = |voltage_mv| Pdo::Fixed {
+            voltage_mv,
+            max_current_ma: 3_000,
+        };
+        let pps = |max_voltage_mv| Pdo::Pps {
+            min_voltage_mv: 3_300,
+            max_voltage_mv,
+            max_current_ma: 3_000,
+        };
+        assert_eq!(
+            SourcePdos::new(vec![]).map(drop),
+            Err(PdoListError::NoVSafe5VFirst)
+        );
+        assert_eq!(
+            SourcePdos::new(vec![fixed(9_000)]).map(drop),
+            Err(PdoListError::NoVSafe5VFirst)
+        );
+        // A leftover word after 20 V decoding as a lower fixed supply.
+        assert_eq!(
+            SourcePdos::new(vec![fixed(5_000), fixed(20_000), fixed(9_000)]).map(drop),
+            Err(PdoListError::FixedNotRising { position: 3 })
+        );
+        assert_eq!(
+            SourcePdos::new(vec![fixed(5_000), pps(11_000), fixed(20_000)]).map(drop),
+            Err(PdoListError::TypeOutOfOrder { position: 3 })
+        );
+        assert_eq!(
+            SourcePdos::new(vec![fixed(5_000), pps(21_000), pps(11_000)]).map(drop),
+            Err(PdoListError::PpsNotRising { position: 3 })
+        );
+        assert_eq!(
+            SourcePdos::new(vec![fixed(5_000), fixed(20_000), pps(11_000), pps(21_000)]).map(drop),
+            Ok(())
+        );
+    }
+
+    #[test]
     fn trailing_zero_words_are_absent_pdos() {
         let r = Response::parse("0x000000000000000000000000000641c2\n").unwrap();
-        assert_eq!(r.pdos(), vec![0x000641c2]);
+        assert_eq!(r.pdos(PdoPage::First), vec![Pdo::decode(0x000641c2)]);
     }
 
     #[test]
@@ -496,10 +717,10 @@ mod tests {
 
     #[test]
     fn fixed_contract_uses_pdo_voltage_and_rdo_current() {
-        let pdos = Response::parse(CAPTURED_PDOS).unwrap().pdos();
+        let pdos = Response::parse(CAPTURED_PDOS).unwrap().pdos(PdoPage::First);
         // Object position 4, operating current 450 × 10 mA.
         let rdo = (4 << 28) | (450 << 10) | 450;
-        let c = contract(&pdos, rdo).unwrap();
+        let c = Contract::negotiated(rdo, &SourcePdos::new(pdos).unwrap()).unwrap();
         assert_eq!(
             c,
             Contract {
@@ -521,8 +742,8 @@ mod tests {
         else {
             panic!("expected a PD sink, got {status:?}");
         };
-        let pdos = Response::parse(CAPTURED_PDOS).unwrap().pdos();
-        let c = contract(&pdos, rdo).unwrap();
+        let pdos = Response::parse(CAPTURED_PDOS).unwrap().pdos(PdoPage::First);
+        let c = Contract::negotiated(rdo, &SourcePdos::new(pdos).unwrap()).unwrap();
         assert_eq!(
             c,
             Contract {
@@ -539,7 +760,7 @@ mod tests {
         assert!(
             Response::parse(CAPTURED_PDOS_5_TO_7)
                 .unwrap()
-                .pdos()
+                .pdos(PdoPage::Second)
                 .is_empty()
         );
     }
@@ -548,12 +769,13 @@ mod tests {
     fn pps_contract_uses_rdo_voltage() {
         // PPS APDO 3.3–21 V, 3 A: type 3, subtype 0.
         let pps = (3 << 30) | (210 << 17) | (33 << 8) | 60;
-        // Object position 1, 9.00 V (450 × 20 mV), 2.00 A (40 × 50 mA).
-        let rdo = (1 << 28) | (450 << 9) | 40;
+        // Object position 2, 9.00 V (450 × 20 mV), 2.00 A (40 × 50 mA).
+        let rdo = (2 << 28) | (450 << 9) | 40;
+        let pdos = SourcePdos::new(vec![Pdo::decode(0x0001912c), Pdo::decode(pps)]).unwrap();
         assert_eq!(
-            contract(&[pps], rdo).unwrap(),
+            Contract::negotiated(rdo, &pdos).unwrap(),
             Contract {
-                object_position: 1,
+                object_position: 2,
                 voltage_mv: 9000,
                 current_ma: 2000
             }
@@ -561,9 +783,31 @@ mod tests {
     }
 
     #[test]
+    fn epr_contract_is_an_error_not_a_standard_range_pdo() {
+        // A 36 V EPR contract selects object position 9; three bits would
+        // read it as 1, the 5 V PDO.
+        let pdos = SourcePdos::new(
+            [0x0001912c, 0x0002d12c, 0x0004b12c, 0x000641c2]
+                .map(Pdo::decode)
+                .to_vec(),
+        )
+        .unwrap();
+        assert_eq!(
+            Contract::negotiated(9 << 28 | 500 << 10, &pdos),
+            Err(ContractError::NoSuchPdo {
+                object_position: 9,
+                pdo_count: 4
+            })
+        );
+    }
+
+    #[test]
     fn rdo_past_the_pdo_list_is_an_error() {
         assert_eq!(
-            contract(&[0x2f81912c], 2 << 28),
+            Contract::negotiated(
+                2 << 28,
+                &SourcePdos::new(vec![Pdo::decode(0x2f81912c)]).unwrap()
+            ),
             Err(ContractError::NoSuchPdo {
                 object_position: 2,
                 pdo_count: 1

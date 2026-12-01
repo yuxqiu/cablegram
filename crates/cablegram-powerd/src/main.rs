@@ -14,12 +14,13 @@ use std::time::Duration;
 use cablegram_powerd::{SysfsPort, read_port_power, ucsi_connector_for_node};
 use cablegram_report::{PortName, PortPower, write_report};
 use clap::Parser;
-use ucsi::{Command, Connector, PowerRole, Response};
+use ucsi::{Command, Connector, Response};
 use usbeehive::watch::{WaitResult, Watcher, WatcherConfig};
 use usbeehive::{DeviceManager, TypeCPort};
 
+/// Where debugfs is mounted; UCSI devices are under `usb/ucsi/<device>`
+/// (drivers/usb/typec/ucsi/debugfs.c).
 const DEBUGFS: &str = "/sys/kernel/debug";
-const UCSI_DEBUGFS: &str = "/sys/kernel/debug/usb/ucsi";
 
 /// One plug produces a burst of uevents (partner, power supply, PD) spread
 /// over a few hundred ms; refresh once the burst is over. 500 ms is the
@@ -41,11 +42,8 @@ const EXIT_CANNOT_RUN: u8 = 2;
 
 fn main() -> ExitCode {
     let args = Args::parse();
-    // The one failure that won't fix itself on a later uevent.
-    if let Err(e) = fs::read_dir(DEBUGFS) {
-        eprintln!(
-            "cannot read {DEBUGFS} ({e}); cablegram-powerd must run as root with debugfs mounted"
-        );
+    if let Err(reason) = check_can_run() {
+        eprintln!("cablegram-powerd can't run here: {reason}");
         return ExitCode::from(EXIT_CANNOT_RUN);
     }
     match run(&args) {
@@ -57,6 +55,27 @@ fn main() -> ExitCode {
     }
 }
 
+/// The failures that no later uevent fixes: debugfs not mounted, kernel
+/// lockdown, or no access to debugfs (not root). Without the lockdown file
+/// (no lockdown LSM, or securityfs not mounted) lockdown is taken as off;
+/// if it is on after all, each port's report carries the open error.
+fn check_can_run() -> Result<(), String> {
+    let mountinfo = fs::read_to_string("/proc/self/mountinfo")
+        .map_err(|e| format!("/proc/self/mountinfo: {e}"))?;
+    if !cablegram_powerd::debugfs_mounted_at(&mountinfo, DEBUGFS) {
+        return Err(format!("debugfs isn't mounted at {DEBUGFS}"));
+    }
+    if let Ok(lockdown) = fs::read_to_string("/sys/kernel/security/lockdown")
+        && let Some(mode) = cablegram_powerd::blocking_lockdown(&lockdown)
+    {
+        return Err(format!(
+            "kernel lockdown ({mode}) blocks writing to debugfs"
+        ));
+    }
+    fs::read_dir(DEBUGFS).map_err(|e| format!("cannot read {DEBUGFS} ({e}); run it as root"))?;
+    Ok(())
+}
+
 fn run(args: &Args) -> io::Result<()> {
     fs::create_dir_all(&args.output_dir)?;
     // Subscribe before the first read, so no uevent falls between them.
@@ -64,8 +83,8 @@ fn run(args: &Args) -> io::Result<()> {
         subsystems: vec!["typec".into(), "power_supply".into()],
     })?;
     let mut manager = DeviceManager::new();
-    let mut published = BTreeMap::new();
-    publish(&mut manager, &args.output_dir, &mut published)?;
+    let mut previous = BTreeMap::new();
+    publish(&mut manager, &args.output_dir, &mut previous)?;
     if args.once {
         return Ok(());
     }
@@ -77,7 +96,7 @@ fn run(args: &Args) -> io::Result<()> {
         while let WaitResult::Readable = watcher.wait(Some(DEBOUNCE)) {
             watcher.drain();
         }
-        publish(&mut manager, &args.output_dir, &mut published)?;
+        publish(&mut manager, &args.output_dir, &mut previous)?;
     }
 }
 
@@ -88,19 +107,19 @@ fn run(args: &Args) -> io::Result<()> {
 fn publish(
     manager: &mut DeviceManager,
     output_dir: &Path,
-    last: &mut BTreeMap<PortName, PortPower>,
+    previous: &mut BTreeMap<PortName, PortPower>,
 ) -> io::Result<()> {
     manager.refresh();
     for port in manager.typec_ports() {
         let name = PortName(port.port_name.clone());
         let power = port_power(port).unwrap_or_else(|message| PortPower::Error { message });
         if let PortPower::Error { message } = &power
-            && last.get(&name) != Some(&power)
+            && previous.get(&name) != Some(&power)
         {
-            eprintln!("{}: {message}", name.0);
+            eprintln!("{name}: {message}");
         }
         write_report(output_dir, &name, &power)?;
-        last.insert(name, power);
+        previous.insert(name, power);
     }
     Ok(())
 }
@@ -113,19 +132,9 @@ fn publish(
 /// answer that disagrees with it.
 fn port_power(port: &TypeCPort) -> Result<PortPower, String> {
     let connector = ucsi_connector(&port.sysfs_path)?;
-    let debugfs_dir = ucsi_debugfs_dir(&port.sysfs_path)?;
-    // The firmware's connected bit follows the partner (the device at the
-    // other end), not a bare cable, so sysfs is compared on the same terms.
-    let sysfs = if port.partner.is_some() {
-        match port.current_power_role().as_str() {
-            "sink" => SysfsPort::Plugged(PowerRole::Sink),
-            "source" => SysfsPort::Plugged(PowerRole::Source),
-            other => return Err(format!("unexpected power_role {other:?}")),
-        }
-    } else {
-        SysfsPort::Unplugged
-    };
-    read_port_power(connector, sysfs, |cmd| send_command(&debugfs_dir, cmd))
+    let debugfs = UcsiDebugfs::for_port(&port.sysfs_path)?;
+    let sysfs = SysfsPort::new(port.partner.is_some(), &port.current_power_role())?;
+    read_port_power(connector, sysfs, |cmd| debugfs.send(cmd))
 }
 
 /// The UCSI connector behind a Type-C port: the port's `firmware_node` is
@@ -138,13 +147,6 @@ fn ucsi_connector(port_dir: &Path) -> Result<Connector, String> {
         |link: PathBuf| fs::canonicalize(&link).map_err(|e| format!("{}: {e}", link.display()));
     let port_node = canonical(port_dir.join("firmware_node"))?;
     let ucsi_node = canonical(port_dir.join("device/firmware_node"))?;
-    if port_node.parent() != Some(ucsi_node.as_path()) {
-        return Err(format!(
-            "{} isn't a child of the UCSI device's node {}",
-            port_node.display(),
-            ucsi_node.display()
-        ));
-    }
     let mut children = Vec::new();
     for entry in fs::read_dir(&ucsi_node).map_err(|e| format!("{}: {e}", ucsi_node.display()))? {
         let entry = entry.map_err(|e| format!("{}: {e}", ucsi_node.display()))?;
@@ -161,28 +163,37 @@ fn ucsi_connector(port_dir: &Path) -> Result<Connector, String> {
     ucsi_connector_for_node(&port_name, children.iter().map(String::as_str))
 }
 
-/// The debugfs directory of the UCSI device that owns the port: named after
-/// the port's parent device (e.g. `USBC000:00`).
-fn ucsi_debugfs_dir(port_dir: &Path) -> Result<PathBuf, String> {
-    let device = fs::read_link(port_dir.join("device")).map_err(|e| format!("device link: {e}"))?;
-    let name = device.file_name().ok_or("device link has no name")?;
-    let dir = Path::new(UCSI_DEBUGFS).join(name);
-    if !dir.join("command").exists() {
-        return Err(format!("{} has no UCSI command file", dir.display()));
-    }
-    Ok(dir)
+/// The debugfs files of one UCSI device: `command` takes a command and
+/// `response` holds the answer.
+struct UcsiDebugfs {
+    dir: PathBuf,
 }
 
-/// Runs one command through debugfs. The kernel keeps a single response
-/// slot per UCSI device (`struct ucsi_debugfs_entry`), so a command and its
-/// response must not interleave with another writer's: every cablegram-powerd
-/// process holds an exclusive lock on the `command` file for the pair.
-fn send_command(debugfs_dir: &Path, cmd: Command) -> Result<Response, Box<dyn std::error::Error>> {
-    let mut command = OpenOptions::new()
-        .write(true)
-        .open(debugfs_dir.join("command"))?;
-    command.lock()?;
-    command.write_all(format!("{:#x}\n", cmd.encode()).as_bytes())?;
-    let text = fs::read_to_string(debugfs_dir.join("response"))?;
-    Ok(Response::parse(&text)?)
+impl UcsiDebugfs {
+    /// The UCSI device that owns the port: its debugfs directory is named
+    /// after the port's parent device (e.g. `USBC000:00`).
+    fn for_port(port_dir: &Path) -> Result<Self, String> {
+        let device =
+            fs::read_link(port_dir.join("device")).map_err(|e| format!("device link: {e}"))?;
+        let name = device.file_name().ok_or("device link has no name")?;
+        let dir = Path::new(DEBUGFS).join("usb/ucsi").join(name);
+        if !dir.join("command").exists() {
+            return Err(format!("{} has no UCSI command file", dir.display()));
+        }
+        Ok(UcsiDebugfs { dir })
+    }
+
+    /// Runs one command. The kernel keeps a single response slot per UCSI
+    /// device (`struct ucsi_debugfs_entry`), so a command and its response
+    /// must not interleave with another writer's: every cablegram-powerd
+    /// process holds an exclusive lock on the `command` file for the pair.
+    fn send(&self, cmd: Command) -> Result<Response, Box<dyn std::error::Error>> {
+        let mut command = OpenOptions::new()
+            .write(true)
+            .open(self.dir.join("command"))?;
+        command.lock()?;
+        command.write_all(format!("{:#x}\n", cmd.encode()).as_bytes())?;
+        let text = fs::read_to_string(self.dir.join("response"))?;
+        Ok(Response::parse(&text)?)
+    }
 }

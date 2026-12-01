@@ -3,6 +3,7 @@ name = "cablegram"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+rust-version.workspace = true
 description = "Shows a card at the screen edge when something is plugged into a USB-C port: link speed, device, charging power"
 publish = false
 
@@ -15,3 +16,6 @@ clap = { version = "4", features = ["derive"] }
 gtk4 = { version = "0.11", features = ["v4_12"] }
 gtk4-layer-shell = "0.9"
 glib-unix = "0.22"
+
+[dev-dependencies]
+tempfile = "3"

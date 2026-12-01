@@ -2,9 +2,9 @@
 //! column of cards stacked from the bottom. Windows take no keyboard focus
 //! and let clicks through.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::BTreeMap;
 
-use cablegram::card::{Card, Tone};
+use cablegram::card::{Card, LINE_CHARS, Tone};
 use cablegram::observation::PortName;
 use cablegram::placement::Side;
 use gtk4::{self as gtk, prelude::*};
@@ -38,7 +38,7 @@ window.cablegram { background: transparent; }
   color: white;
 }
 .headline { font-size: 15pt; font-weight: 600; font-feature-settings: "tnum"; }
-.line { font-size: 10pt; color: alpha(white, 0.68); }
+.detail { font-size: 10pt; color: alpha(white, 0.68); }
 .marker { min-width: 9px; min-height: 9px; border-radius: 5px; }
 .tone-good .marker { background: #30d158; }
 .tone-warning .marker { background: #ff9f0a; }
@@ -46,11 +46,23 @@ window.cablegram { background: transparent; }
 "#;
 
 pub struct Overlay {
-    sides: BTreeMap<PortName, Side>,
-    edges: HashMap<Side, EdgeWindow>,
+    edges: EdgeWindows,
     cards: BTreeMap<PortName, CardWidget>,
-    /// Ports without a side that have already been logged.
-    reported_unplaced: BTreeSet<PortName>,
+}
+
+/// One window per screen edge.
+struct EdgeWindows {
+    left: EdgeWindow,
+    right: EdgeWindow,
+}
+
+impl EdgeWindows {
+    fn get(&self, side: Side) -> &EdgeWindow {
+        match side {
+            Side::Left => &self.left,
+            Side::Right => &self.right,
+        }
+    }
 }
 
 struct EdgeWindow {
@@ -67,8 +79,7 @@ struct CardWidget {
 }
 
 impl Overlay {
-    /// `sides` holds the edge for every port present at startup.
-    pub fn new(sides: BTreeMap<PortName, Side>) -> Self {
+    pub fn new() -> Self {
         let provider = gtk::CssProvider::new();
         provider.load_from_string(CSS);
         let display = gtk::gdk::Display::default().expect("GTK is initialised with a display");
@@ -77,28 +88,18 @@ impl Overlay {
             &provider,
             gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
         );
-        let edges = [Side::Left, Side::Right]
-            .map(|side| (side, EdgeWindow::new(side)))
-            .into();
         Overlay {
-            sides,
-            edges,
+            edges: EdgeWindows {
+                left: EdgeWindow::new(Side::Left),
+                right: EdgeWindow::new(Side::Right),
+            },
             cards: BTreeMap::new(),
-            reported_unplaced: BTreeSet::new(),
         }
     }
 
-    pub fn show(&mut self, port: &PortName, card: &Card) {
-        let Some(&side) = self.sides.get(port) else {
-            if self.reported_unplaced.insert(port.clone()) {
-                eprintln!(
-                    "cablegram: {} appeared after startup and has no side; restart to show it",
-                    port.0
-                );
-            }
-            return;
-        };
-        let edge = &self.edges[&side];
+    /// Shows `card` for `port` on the `side` edge, or updates the one shown.
+    pub fn show(&mut self, port: &PortName, side: Side, card: &Card) {
+        let edge = self.edges.get(side);
         if !self.cards.contains_key(port) {
             let widget = CardWidget::new(side);
             // Keep cards in port order: insert after the nearest earlier port
@@ -111,7 +112,7 @@ impl Overlay {
                 .map(|(_, w)| w.revealer.clone());
             edge.column
                 .insert_child_after(&widget.revealer, previous.as_ref());
-            hide_window_when_column_empties(&widget.revealer, edge);
+            edge.hide_when_empty(&widget.revealer);
             self.cards.insert(port.clone(), widget);
         }
         // Map the window before revealing: a revealer that isn't mapped
@@ -157,26 +158,33 @@ impl EdgeWindow {
         window.set_child(Some(&column));
         EdgeWindow { window, column }
     }
-}
 
-/// Hides the edge window once its last card has faded out, so no empty
-/// surface lingers.
-fn hide_window_when_column_empties(revealer: &gtk::Revealer, edge: &EdgeWindow) {
-    let window = edge.window.clone();
-    let column = edge.column.clone();
-    revealer.connect_child_revealed_notify(move |_| {
-        let mut child = column.first_child();
-        while let Some(widget) = child {
-            if widget
-                .downcast_ref::<gtk::Revealer>()
-                .is_some_and(|r| r.reveals_child())
-            {
+    /// Once `revealer`, a card in this window, has faded out: gives up its
+    /// slot, so cards shown later sit at the bottom edge rather than above
+    /// an invisible one (a hidden revealer keeps its size while visible),
+    /// and hides the window if no other card is showing, so no empty
+    /// surface lingers.
+    fn hide_when_empty(&self, revealer: &gtk::Revealer) {
+        let window = self.window.clone();
+        let column = self.column.clone();
+        revealer.connect_child_revealed_notify(move |revealer| {
+            if revealer.is_child_revealed() {
                 return;
             }
-            child = widget.next_sibling();
-        }
-        window.set_visible(false);
-    });
+            revealer.set_visible(false);
+            let mut child = column.first_child();
+            while let Some(widget) = child {
+                if widget
+                    .downcast_ref::<gtk::Revealer>()
+                    .is_some_and(|r| r.reveals_child())
+                {
+                    return;
+                }
+                child = widget.next_sibling();
+            }
+            window.set_visible(false);
+        });
+    }
 }
 
 impl CardWidget {
@@ -212,10 +220,15 @@ impl CardWidget {
             self.lines.remove(&old);
         }
         for line in &card.lines {
+            // The card breaks lines between facts; wrapping here only splits
+            // a single fact longer than a line, such as a long device name.
             let label = gtk::Label::builder()
                 .label(line)
                 .xalign(0.0)
-                .css_classes(["line"])
+                .wrap(true)
+                .wrap_mode(gtk::pango::WrapMode::WordChar)
+                .max_width_chars(LINE_CHARS as i32)
+                .css_classes(["detail"])
                 .build();
             self.lines.append(&label);
         }
@@ -231,6 +244,8 @@ impl CardWidget {
                 Side::Right => gtk::RevealerTransitionType::SlideLeft,
             });
             self.revealer.set_transition_duration(SLIDE_IN_MS);
+            // Takes its slot back if it faded out before (`hide_when_empty`).
+            self.revealer.set_visible(true);
             self.revealer.set_reveal_child(true);
         }
     }

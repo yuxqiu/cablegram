@@ -4,32 +4,43 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+
 use std::time::{Instant, SystemTime};
+use tempfile::TempDir;
 
 use cablegram::card::Tone;
-use cablegram::observation::{DeviceId, DeviceKind, PortName};
-use cablegram::sysfs_source::SysfsSource;
+use cablegram::observation::{
+    DeviceId, DeviceKind, PortName, Source, Usb4Link, Usb4Protocol, UsbCapability, UsbClass,
+};
 use cablegram::tracker::{Effect, SETTLE, Tracker};
 
-/// A scratch directory removed on drop.
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(label: &str) -> Self {
-        use std::sync::atomic::{AtomicU32, Ordering};
-        static N: AtomicU32 = AtomicU32::new(0);
-        let n = N.fetch_add(1, Ordering::Relaxed);
-        let path =
-            std::env::temp_dir().join(format!("cablegram-{label}-{}-{n}", std::process::id()));
-        fs::create_dir_all(&path).unwrap();
-        TempDir(path)
+fn usb(bus_port: &str) -> DeviceId {
+    DeviceId::Usb {
+        bus_port: bus_port.into(),
     }
 }
 
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+fn usb4(route: &str) -> DeviceId {
+    DeviceId::Usb4 {
+        route: route.into(),
     }
+}
+
+/// A Binary Object Store (`bos_descriptors`, USB 3.2 §9.6.2): the BOS
+/// header, then a USB 2.0 Extension capability, then, for a SuperSpeed
+/// device, a SuperSpeed capability listing Full, High and Gen 1 speeds.
+fn bos(superspeed: bool) -> Vec<u8> {
+    let usb2_extension = [7, 0x10, 0x02, 0x02, 0x00, 0x00, 0x00];
+    let superspeed_cap = [10, 0x10, 0x03, 0x00, 0x0e, 0x00, 0x01, 0x0a, 0xff, 0x07];
+    let mut caps = usb2_extension.to_vec();
+    if superspeed {
+        caps.extend(superspeed_cap);
+    }
+    let total = (5 + caps.len()) as u16;
+    let count = if superspeed { 2 } else { 1 };
+    let mut blob = vec![5, 0x0f, total as u8, (total >> 8) as u8, count];
+    blob.extend(caps);
+    blob
 }
 
 fn write(dir: &Path, attrs: &[(&str, &str)]) {
@@ -48,8 +59,8 @@ struct Machine {
 impl Machine {
     fn new() -> Self {
         let m = Machine {
-            sysfs: TempDir::new("sysfs"),
-            reports: TempDir::new("reports"),
+            sysfs: tempfile::tempdir().unwrap(),
+            reports: tempfile::tempdir().unwrap(),
         };
         for port in ["port0", "port1"] {
             write(
@@ -72,11 +83,11 @@ impl Machine {
     }
 
     fn typec(&self) -> PathBuf {
-        self.sysfs.0.join("class/typec")
+        self.sysfs.path().join("class/typec")
     }
 
     fn usb(&self) -> PathBuf {
-        self.sysfs.0.join("bus/usb/devices")
+        self.sysfs.path().join("bus/usb/devices")
     }
 
     fn plug(&self, port: &str) {
@@ -93,6 +104,7 @@ impl Machine {
         class: &str,
         interface_class: &str,
         speed: &str,
+        superspeed: bool,
     ) {
         let dir = self.usb().join(bus_port);
         write(
@@ -105,6 +117,7 @@ impl Machine {
                 ("speed", speed),
             ],
         );
+        fs::write(dir.join("bos_descriptors"), bos(superspeed)).unwrap();
         write(
             &dir.join(format!("{bus_port}:1.0")),
             &[("bInterfaceClass", interface_class)],
@@ -132,7 +145,11 @@ impl Machine {
 
     fn usb4_router(&self, route: &str, attrs: &[(&str, &str)]) {
         write(
-            &self.sysfs.0.join("bus/thunderbolt/devices").join(route),
+            &self
+                .sysfs
+                .path()
+                .join("bus/thunderbolt/devices")
+                .join(route),
             attrs,
         );
     }
@@ -142,7 +159,7 @@ impl Machine {
     /// can fall before a reading taken a moment earlier; the helper's real
     /// writes come at least its 500 ms debounce after a plug.
     fn report(&self, file: &str, json: &str) {
-        let path = self.reports.0.join(file);
+        let path = self.reports.path().join(file);
         fs::write(&path, json).unwrap();
         fs::File::options()
             .write(true)
@@ -152,14 +169,14 @@ impl Machine {
             .unwrap();
     }
 
-    fn source(&self) -> SysfsSource {
-        SysfsSource::new(&self.sysfs.0, &self.reports.0)
+    fn source(&self) -> Source {
+        Source::new(self.sysfs.path(), self.reports.path())
     }
 }
 
 const CHARGING_90W: &str = r#"{"state":"contract","role":"sink",
-  "contract":{"object_position":4,"voltage_mv":20000,"current_ma":4500},
-  "source_pdos":[{"type":"fixed","voltage_mv":20000,"max_current_ma":4500}]}"#;
+  "contract":{"object_position":2,"voltage_mv":20000,"current_ma":4500},
+  "source_pdos":[{"type":"fixed","voltage_mv":5000,"max_current_ma":3000},{"type":"fixed","voltage_mv":20000,"max_current_ma":4500}]}"#;
 
 fn plug_in_usb4_display(m: &Machine) {
     m.plug("port1");
@@ -174,8 +191,8 @@ fn plug_in_usb4_display(m: &Machine) {
             ("rx_lanes", "2"),
         ],
     );
-    m.usb_device("2-3", "Display Hub", "09", "09", "10000");
-    m.usb_device("2-3.2", "2.5G LAN", "00", "ff", "5000");
+    m.usb_device("2-3", "Display Hub", "09", "09", "10000", true);
+    m.usb_device("2-3.2", "2.5G LAN", "00", "ff", "5000", true);
     m.report("port1.json", CHARGING_90W);
 }
 
@@ -183,7 +200,7 @@ fn plug_in_usb4_display(m: &Machine) {
 fn reads_ports_devices_and_power() {
     let m = Machine::new();
     plug_in_usb4_display(&m);
-    m.usb_device("3-1", "Pocket SSD", "00", "08", "5000");
+    m.usb_device("3-1", "Pocket SSD", "00", "08", "5000", true);
     let obs = m.source().observe();
 
     assert!(obs.ports[&PortName("port1".into())].plugged);
@@ -192,22 +209,50 @@ fn reads_ports_devices_and_power() {
     assert!(reports.contains_key(&PortName("port1".into())));
     assert!(!reports.contains_key(&PortName("port0".into())));
 
-    let device = |id: &str| obs.devices[&DeviceId(id.into())].clone();
-    assert_eq!(device("usb4:0-1").kind, DeviceKind::Usb4);
-    assert_eq!(device("usb4:0-1").name, "Display 27");
-    assert_eq!(device("usb4:0-1").link_kbps, 40_000_000);
-    assert_eq!(device("usb:2-3").kind, DeviceKind::Usb);
-    assert_eq!(device("usb:2-3.2").kind, DeviceKind::Usb);
-    assert_eq!(device("usb:3-1").kind, DeviceKind::UsbStorage);
+    let device = |id: &DeviceId| obs.devices[id].clone();
+    let display = device(&usb4("0-1"));
+    let lanes = Usb4Link {
+        protocol: None,
+        lanes: 2,
+        lane_kbps: 20_000_000,
+    };
+    assert_eq!(display.kind, DeviceKind::Usb4(lanes));
+    assert_eq!(display.name, "Display 27");
+    assert_eq!(display.link_kbps(), 40_000_000);
+    let usb3 = UsbCapability::SuperSpeed;
+    assert_eq!(
+        device(&usb("2-3")).kind,
+        DeviceKind::Usb {
+            class: UsbClass::Other,
+            capability: usb3,
+            link_kbps: 10_000_000
+        }
+    );
+    assert_eq!(
+        device(&usb("2-3.2")).kind,
+        DeviceKind::Usb {
+            class: UsbClass::Other,
+            capability: usb3,
+            link_kbps: 5_000_000
+        }
+    );
+    assert_eq!(
+        device(&usb("3-1")).kind,
+        DeviceKind::Usb {
+            class: UsbClass::Storage,
+            capability: usb3,
+            link_kbps: 5_000_000
+        }
+    );
     // Root hubs and the host router are not devices.
-    assert!(!obs.devices.contains_key(&DeviceId("usb:usb2".into())));
-    assert!(!obs.devices.contains_key(&DeviceId("usb4:0-0".into())));
+    assert!(!obs.devices.contains_key(&usb("usb2")));
+    assert!(!obs.devices.contains_key(&usb4("0-0")));
 }
 
 #[test]
 fn missing_report_dir_means_helper_not_running() {
     let m = Machine::new();
-    fs::remove_dir_all(&m.reports.0).unwrap();
+    fs::remove_dir_all(m.reports.path()).unwrap();
     let obs = m.source().observe();
     assert_eq!(obs.reports, None);
 }
@@ -224,7 +269,7 @@ fn unreadable_report_is_missing() {
 fn report_belongs_to_the_port_in_its_file_name() {
     let m = Machine::new();
     m.report("port0.json", CHARGING_90W);
-    m.report("port0.json.tmp", CHARGING_90W);
+    m.report("port0.json.1234.tmp", CHARGING_90W);
     let obs = m.source().observe();
     let reports = obs.reports.unwrap();
     assert_eq!(
@@ -236,9 +281,36 @@ fn report_belongs_to_the_port_in_its_file_name() {
 #[test]
 fn low_speed_device_keeps_its_fraction() {
     let m = Machine::new();
-    m.usb_device("3-3", "Keyboard", "00", "03", "1.5");
+    m.usb_device("3-3", "Keyboard", "00", "03", "1.5", false);
     let obs = m.source().observe();
-    assert_eq!(obs.devices[&DeviceId("usb:3-3".into())].link_kbps, 1_500);
+    assert_eq!(obs.devices[&usb("3-3")].link_kbps(), 1_500);
+}
+
+#[test]
+fn superspeed_capability_comes_from_the_bos_whatever_the_link() {
+    let m = Machine::new();
+    // A USB 3 drive held to 480 Mb/s still lists SuperSpeed in its BOS.
+    m.usb_device("3-1", "Pocket SSD", "00", "08", "480", true);
+    // A USB 2.1 device has a BOS too, without a SuperSpeed capability.
+    m.usb_device("3-2", "Camera", "ef", "0e", "480", false);
+    let obs = m.source().observe();
+    let kind = |id| obs.devices[&usb(id)].kind;
+    assert_eq!(
+        kind("3-1"),
+        DeviceKind::Usb {
+            class: UsbClass::Storage,
+            capability: UsbCapability::SuperSpeed,
+            link_kbps: 480_000
+        }
+    );
+    assert_eq!(
+        kind("3-2"),
+        DeviceKind::Usb {
+            class: UsbClass::Other,
+            capability: UsbCapability::Usb2,
+            link_kbps: 480_000
+        }
+    );
 }
 
 #[test]
@@ -246,6 +318,21 @@ fn cable_without_partner_is_not_a_plug() {
     let m = Machine::new();
     write(&m.typec().join("port0-cable"), &[("type", "passive")]);
     assert!(!m.source().observe().ports[&PortName("port0".into())].plugged);
+}
+
+#[test]
+fn first_reading_gives_every_ports_firmware_position() {
+    let m = Machine::new();
+    write(
+        &m.typec().join("port1/physical_location"),
+        &[("horizontal_position", "left")],
+    );
+    let (_, positions) = m.source().first_reading();
+    assert_eq!(positions[&PortName("port0".into())], None);
+    assert_eq!(
+        positions[&PortName("port1".into())].as_deref(),
+        Some("left")
+    );
 }
 
 #[test]
@@ -258,12 +345,9 @@ fn router_without_link_attributes_is_skipped() {
 #[test]
 fn unnamed_usb_device_gets_its_ids() {
     let m = Machine::new();
-    m.usb_device("3-2", "", "00", "03", "12");
+    m.usb_device("3-2", "", "00", "03", "12", false);
     let obs = m.source().observe();
-    assert_eq!(
-        obs.devices[&DeviceId("usb:3-2".into())].name,
-        "USB device 1234:5678"
-    );
+    assert_eq!(obs.devices[&usb("3-2")].name, "USB device 1234:5678");
 }
 
 /// The whole pipeline: a reading before the plug, the plug, and the card.
@@ -283,7 +367,7 @@ fn plugging_a_usb4_display_shows_its_card() {
     };
     assert_eq!(port.0, "port1");
     assert_eq!(card.headline, "40 Gb/s");
-    assert_eq!(card.lines, vec!["Display 27 · USB4 · charging at 90 W"]);
+    assert_eq!(card.lines, ["Display 27 · 2 × 20 Gb/s", "Charging at 90 W"]);
     assert_eq!(card.tone, Tone::Good);
 
     let hide_at = tracker.next_deadline(t0 + SETTLE).unwrap();
@@ -305,16 +389,13 @@ fn slow_drive_plugged_into_port0_warns() {
     let t0 = Instant::now();
 
     m.plug("port0");
-    m.usb_device("3-1", "Backup Stick", "00", "08", "480");
+    m.usb_device("3-1", "Backup Stick", "00", "08", "480", false);
     let effects = tracker.observe(source.observe(), t0);
     let [Effect::Show { card, .. }] = effects.as_slice() else {
         panic!("expected one card, got {effects:?}");
     };
     assert_eq!(card.headline, "480 Mb/s");
-    assert_eq!(
-        card.lines[0],
-        "Backup Stick · USB 2.0 · 100 GB in about 42 min"
-    );
+    assert_eq!(card.lines, ["Backup Stick · USB 2.0"]);
     assert_eq!(card.tone, Tone::Warning);
 }
 
@@ -322,24 +403,24 @@ fn slow_drive_plugged_into_port0_warns() {
 fn devices_on_built_in_ports_are_left_out() {
     let m = Machine::new();
     m.root_port("3-5", "hardwired", None);
-    m.usb_device("3-5", "Integrated Camera", "ef", "0e", "480");
+    m.usb_device("3-5", "Integrated Camera", "ef", "0e", "480", false);
     m.root_port("3-2", "hotplug", None);
-    m.usb_device("3-2", "Pocket SSD", "00", "08", "480");
+    m.usb_device("3-2", "Pocket SSD", "00", "08", "480", false);
     let obs = m.source().observe();
-    assert!(!obs.devices.contains_key(&DeviceId("usb:3-5".into())));
-    assert_eq!(obs.devices[&DeviceId("usb:3-2".into())].linked_port, None);
+    assert!(!obs.devices.contains_key(&usb("3-5")));
+    assert_eq!(obs.devices[&usb("3-2")].linked_port, None);
 }
 
 #[test]
 fn connector_link_names_the_port_for_the_whole_tree() {
     let m = Machine::new();
     m.root_port("2-3", "hotplug", Some("port1"));
-    m.usb_device("2-3", "Display Hub", "09", "09", "10000");
-    m.usb_device("2-3.2", "2.5G LAN", "00", "ff", "5000");
+    m.usb_device("2-3", "Display Hub", "09", "09", "10000", true);
+    m.usb_device("2-3.2", "2.5G LAN", "00", "ff", "5000", true);
     let obs = m.source().observe();
-    for id in ["usb:2-3", "usb:2-3.2"] {
+    for id in ["2-3", "2-3.2"] {
         assert_eq!(
-            obs.devices[&DeviceId(id.into())].linked_port,
+            obs.devices[&usb(id)].linked_port,
             Some(PortName("port1".into())),
             "{id}"
         );
@@ -347,9 +428,12 @@ fn connector_link_names_the_port_for_the_whole_tree() {
 }
 
 #[test]
-fn usb4_router_takes_the_host_adapter_connector_link() {
+fn usb4_router_takes_the_host_adapters_connector_and_protocol() {
     let m = Machine::new();
-    let host_port = m.sysfs.0.join("bus/thunderbolt/devices/0-0/usb4_port3");
+    let host_port = m
+        .sysfs
+        .path()
+        .join("bus/thunderbolt/devices/0-0/usb4_port3");
     write(&host_port, &[("link", "usb4")]);
     std::os::unix::fs::symlink(m.typec().join("port0"), host_port.join("connector")).unwrap();
     m.usb4_router("0-0", &[("generation", "4")]);
@@ -363,10 +447,14 @@ fn usb4_router_takes_the_host_adapter_connector_link() {
         ],
     );
     let obs = m.source().observe();
-    assert_eq!(
-        obs.devices[&DeviceId("usb4:0-3".into())].linked_port,
-        Some(PortName("port0".into()))
-    );
+    let dock = &obs.devices[&usb4("0-3")];
+    assert_eq!(dock.linked_port, Some(PortName("port0".into())));
+    let link = Usb4Link {
+        protocol: Some(Usb4Protocol::Usb4),
+        lanes: 2,
+        lane_kbps: 20_000_000,
+    };
+    assert_eq!(dock.kind, DeviceKind::Usb4(link));
 }
 
 /// The seam between the two modules: two ports plugged in the same reading,
@@ -381,7 +469,7 @@ fn linked_drive_lands_on_its_port_when_two_plug_at_once() {
     m.plug("port0");
     m.plug("port1");
     m.root_port("2-1", "hotplug", Some("port0"));
-    m.usb_device("2-1", "Pocket SSD", "00", "08", "10000");
+    m.usb_device("2-1", "Pocket SSD", "00", "08", "10000", true);
     let effects = tracker.observe(source.observe(), Instant::now());
 
     let headline = |name: &str| {

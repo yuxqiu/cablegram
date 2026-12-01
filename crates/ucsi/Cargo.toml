@@ -3,6 +3,7 @@ name = "ucsi"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+rust-version.workspace = true
 description = "Encodes UCSI read commands and decodes their responses, for the kernel's UCSI debugfs interface"
 publish = false
 

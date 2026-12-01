@@ -56,8 +56,11 @@ in
         Restart = "on-failure";
         # Waits out systemd's default start limit (5 starts in 10 s), so a
         # session that starts before the Type-C ports exist still gets the
-        # popup once they do.
+        # popup once they do…
         RestartSec = "5s";
+        # …except when restarting can't help (no layer-shell support, or a
+        # port with no side): cablegram's EXIT_CANNOT_RUN.
+        RestartPreventExitStatus = 2;
       };
       Install.WantedBy = [ "graphical-session.target" ];
     };

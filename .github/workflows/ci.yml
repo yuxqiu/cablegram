@@ -1,8 +1,8 @@
 name: CI
 
-# `nix flake check` is the single source of truth: both package builds (which
-# run the tests), Clippy and rustdoc (warnings denied), rustfmt, and the
-# NixOS and Home Manager modules.
+# `nix flake check` is the single source of truth: both package builds, every
+# crate's tests, Clippy and rustdoc (warnings denied), rustfmt, and the NixOS
+# and Home Manager modules.
 
 on:
   push:

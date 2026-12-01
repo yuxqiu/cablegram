@@ -20,8 +20,8 @@ The flake only sees files in the git index, so `git add` new files before runnin
 | Layer | Command | What it covers |
 |---|---|---|
 | Unit | `cargo test` | `ucsi` decoding (including captured firmware responses); `cablegram-report` file naming and JSON shape; `cablegram-powerd` connector mapping and report logic against a fake firmware; the popup's card text, tracker timing and attribution, and side resolution |
-| Fixture integration | `cargo test -p cablegram --test sysfs_source` | The popup's I/O layer against hand-built sysfs trees and report files, plus source → tracker → card end to end |
-| Nix (what CI runs) | `nix flake check` | Builds both packages (running their tests in the sandbox); Clippy and rustdoc on the workspace with warnings denied; rustfmt and nixfmt; and the NixOS and Home Manager modules, asserting on the generated services |
+| Fixture integration | `cargo test -p cablegram --test source` | The popup's I/O layer against hand-built sysfs trees and report files, plus source → tracker → card end to end |
+| Nix (what CI runs) | `nix flake check` | Builds both packages; runs every crate's tests (`cargo test --workspace`) in the sandbox; Clippy and rustdoc on the workspace with warnings denied; rustfmt and nixfmt; and the NixOS and Home Manager modules, asserting on the generated services |
 | Headless GUI | `scripts/headless-e2e.sh` | The real `cablegram` binary in a headless sway (see below) |
 
 `scripts/headless-e2e.sh` runs the real binary against a fixture tree and "plugs" devices by editing it. It checks that:
@@ -30,10 +30,12 @@ The flake only sees files in the git index, so `git add` new files before runnin
 - each card appears on the right edge (grim screenshots) and says the expected text (the popup logs every card)
 - the card slides in (partly drawn early in the animation)
 - it is still visible at 3.5 s and gone after 4 s plus the fade
-- unplugging removes it in under its 4 s
+- unplugging removes it before its 4 s timer would have (measured from when it was shown)
 - two cards on one edge stack
+- a card shown after another on its edge has faded sits at the bottom edge, with no gap
+- a port that appears after startup makes it exit with status 1
 
-It exits non-zero on failure. `BIN=…` tests another binary (e.g. `$(nix build --print-out-paths .#cablegram)/bin/cablegram`); `WORK=…` keeps logs and screenshots there. CI doesn't run it: it needs a Wayland compositor.
+It builds `target/debug/cablegram` first and exits non-zero on failure. `BIN=…` tests another binary instead (e.g. `$(nix build --print-out-paths .#cablegram)/bin/cablegram`); `WORK=…` keeps logs and screenshots there. CI doesn't run it yet: it hasn't been tried on GitHub's runners, and its screenshots are timed against the popup's animations, which assumes a machine that isn't overloaded.
 
 ## Release
 
@@ -45,15 +47,16 @@ The binaries link GTK 4 (4.12 or newer) and gtk4-layer-shell dynamically; users 
 ## Run on real hardware
 
 ```sh
-sudo ./target/debug/cablegram-powerd --once --output-dir /tmp/cablegram-test   # one report per port
-cat /tmp/cablegram-test/*.json
-sudo ./target/debug/cablegram-powerd                                           # keeps watching; writes /run/cablegram
+d=$(sudo mktemp -d)                                         # root-owned: never point root at a directory others can write
+sudo ./target/debug/cablegram-powerd --once --output-dir "$d"   # one report per port
+sudo sh -c 'cat "$1"/*.json' _ "$d"           # the glob must expand as root
+sudo ./target/debug/cablegram-powerd                        # keeps watching; writes /run/cablegram
 ./target/debug/cablegram                                                  # add --side portN=left|right as needed
 ```
 
 `cablegram` shows nothing for devices already plugged in when it starts; plug something in to see a card. Each card it shows is also printed to stderr (the journal, under the Home Manager service).
 
-A report file holds one port's power state, e.g. `{"state":"contract","role":"sink","contract":{…},"power_mw":90000,"source_pdos":[…]}`; its name is the port.
+A report file holds one port's power state, e.g. `{"state":"contract","role":"sink","contract":{"object_position":4,"voltage_mv":20000,"current_ma":4500},"source_pdos":[…]}`; its name is the port.
 
 ## NixOS / Home Manager
 
