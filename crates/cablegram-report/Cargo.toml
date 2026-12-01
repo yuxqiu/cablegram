@@ -1,0 +1,12 @@
+[package]
+name = "cablegram-report"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "The power report cablegram-powerd writes and cablegram reads, and the port rules both share"
+publish = false
+
+[dependencies]
+ucsi = { path = "../ucsi" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

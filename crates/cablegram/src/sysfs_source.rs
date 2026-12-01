@@ -7,7 +7,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime};
 
-use cablegram_powerd::PortPower;
+use cablegram_report::PortPower;
 use usbeehive::{DeviceManager, Sysfs, ThunderboltRouter, UsbDevice};
 
 use crate::observation::{Device, DeviceId, DeviceKind, Observation, Port, PortName, Report};
@@ -45,7 +45,7 @@ impl SysfsSource {
                 (
                     PortName(p.port_name.clone()),
                     Port {
-                        plugged: cablegram_powerd::is_plugged(p),
+                        plugged: p.partner.is_some(),
                         firmware_position,
                     },
                 )
@@ -220,7 +220,7 @@ fn read_reports(dir: &Path) -> Option<BTreeMap<PortName, Report>> {
     };
     let mut reports = BTreeMap::new();
     for path in entries.flatten().map(|e| e.path()) {
-        let Some(port) = cablegram_powerd::report_port(&path) else {
+        let Some(port) = cablegram_report::report_port(&path) else {
             continue;
         };
         match read_report(&path) {

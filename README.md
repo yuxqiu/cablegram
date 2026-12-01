@@ -51,7 +51,7 @@ sudo ./target/release/cablegram-powerd &    # optional: charging power
 Linux usually knows the charging current but not the voltage, so it can't show
 watts. `cablegram-powerd` asks the USB-C firmware directly, which needs root.
 It only reads, never changes anything. Without it, cablegram still shows link
-speeds. It doesn't work under kernel lockdown.
+speeds. It needs Linux 6.6 or newer and doesn't work under kernel lockdown.
 
 ## Limitations
 

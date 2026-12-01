@@ -29,7 +29,7 @@ struct Args {
     #[arg(long = "side", value_parser = parse_side)]
     sides: Vec<(PortName, Side)>,
     /// Where cablegram-powerd writes its reports.
-    #[arg(long, default_value = cablegram_powerd::REPORT_DIR)]
+    #[arg(long, default_value = cablegram_report::REPORT_DIR)]
     report_dir: PathBuf,
     /// Read hardware state from this tree instead of /sys (for tests).
     #[arg(long, default_value = "/sys", hide = true)]

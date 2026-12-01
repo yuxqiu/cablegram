@@ -1,79 +1,53 @@
-//! The power report `cablegram-powerd` publishes for each Type-C port, the rules
-//! both it and `cablegram` share about ports and report files, and the
-//! logic that builds a report from UCSI answers. The UCSI transport is
-//! passed in, so this logic runs without root or hardware in tests.
+//! The helper's logic, kept free of I/O so it runs without root or hardware
+//! in tests: which UCSI connector a Type-C port is, and how a power report
+//! is built from the firmware's answers. The UCSI transport is passed in.
 
-use std::fs;
-use std::io;
-use std::path::{Path, PathBuf};
+use cablegram_report::PortPower;
+use ucsi::{Command, Connector, ConnectorStatus, Pdo, PdoPage, PowerRole, Response, Supply};
 
-use serde::{Deserialize, Serialize};
-use ucsi::{
-    Command, Connector, ConnectorStatus, Contract, NonPdMode, Pdo, PdoPage, PowerRole, Response,
-    Supply,
-};
-
-/// Default directory for the reports, one `<port>.json` per Type-C port.
-/// The NixOS module creates it as the service's `RuntimeDirectory`
-/// (`nix/nixos-module.nix`).
-pub const REPORT_DIR: &str = "/run/cablegram";
-
-/// A `/sys/class/typec` port name, e.g. `port1`.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct PortName(pub String);
-
-/// Whether something is plugged into a port. A Type-C partner is the
-/// device at the other end; a cable alone, without one, isn't a plug.
-pub fn is_plugged(port: &usbeehive::TypeCPort) -> bool {
-    port.partner.is_some()
-}
-
-/// Where the report for `port` lives.
-pub fn report_path(dir: &Path, port: &PortName) -> PathBuf {
-    dir.join(format!("{}.json", port.0))
-}
-
-/// The port a report file belongs to, from its name; `None` for anything
-/// that isn't a finished report, such as the temporary file `write_report`
-/// renames into place.
-pub fn report_port(path: &Path) -> Option<PortName> {
-    if path.extension()? != "json" {
-        return None;
-    }
-    Some(PortName(path.file_stem()?.to_string_lossy().into_owned()))
-}
-
-/// Writes a port's report so readers never see half a file: a sibling
-/// first, then a rename over the report.
-pub fn write_report(dir: &Path, port: &PortName, power: &PortPower) -> io::Result<()> {
-    let path = report_path(dir, port);
-    let tmp = path.with_extension("json.tmp");
-    fs::write(&tmp, serde_json::to_vec_pretty(power)?)?;
-    fs::rename(tmp, path)
-}
-
-/// The contents of a report file.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "state", rename_all = "snake_case")]
-pub enum PortPower {
-    Disconnected,
-    /// Connected without a USB-PD contract (default USB power, BC 1.2 or
-    /// Type-C current).
-    NoPowerDelivery {
-        role: PowerRole,
-        mode: NonPdMode,
-    },
-    /// A USB-PD contract. `source_pdos` are the profiles of whichever side
-    /// supplies the power: the partner when `role` is `sink`, this machine
-    /// when it is `source`.
-    Contract {
-        role: PowerRole,
-        contract: Contract,
-        source_pdos: Vec<Pdo>,
-    },
-    Error {
-        message: String,
-    },
+/// The UCSI connector whose firmware node is `port_node`, given the names of
+/// all ACPI child devices of the UCSI device.
+///
+/// The kernel gives connector N the N-th child node of the UCSI device, in
+/// the order the children were registered (`ucsi_find_fwnode`,
+/// `drivers/usb/typec/ucsi/ucsi.c`; `acpi_get_next_subnode`,
+/// `drivers/acpi/property.c`). A child without a `_HID` is named
+/// `device:<hex>`, numbered from one counter in that same registration order
+/// (`acpi_device_set_name`, `drivers/acpi/scan.c`), so sorting by that
+/// number restores the kernel's order. A child with a `_HID` gets its number
+/// from a separate counter, so its place in the order is unknown and this
+/// fails instead of guessing.
+pub fn ucsi_connector_for_node<'a>(
+    port_node: &str,
+    child_nodes: impl IntoIterator<Item = &'a str>,
+) -> Result<Connector, String> {
+    let mut numbered = child_nodes
+        .into_iter()
+        .map(|name| {
+            name.strip_prefix("device:")
+                .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+                .map(|number| (number, name))
+                .ok_or_else(|| {
+                    format!(
+                        "UCSI child node {name:?} isn't named device:<hex>; connector order unknown"
+                    )
+                })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    numbered.sort_unstable();
+    let position = numbered
+        .iter()
+        .position(|&(_, name)| name == port_node)
+        .ok_or_else(|| format!("{port_node:?} isn't a child node of the UCSI device"))?;
+    u8::try_from(position + 1)
+        .ok()
+        .and_then(Connector::new)
+        .ok_or_else(|| {
+            format!(
+                "{port_node:?} is child {} of the UCSI device, beyond UCSI's connector range",
+                position + 1
+            )
+        })
 }
 
 /// What sysfs says about a port, to check the firmware's answer against.
@@ -144,6 +118,29 @@ pub fn read_port_power<E: std::fmt::Display>(
 mod tests {
     use super::*;
     use ucsi::PdoOwner;
+
+    #[test]
+    fn connector_is_the_position_in_registration_order() {
+        // Listed out of order, as readdir may return them. The numbers are
+        // hex and compared as numbers: 0x100 comes after 0xff, though "100"
+        // sorts before "ff" as text.
+        let children = ["device:100", "device:ff", "device:09"];
+        let number = |node| ucsi_connector_for_node(node, children).map(Connector::number);
+        assert_eq!(number("device:09"), Ok(1));
+        assert_eq!(number("device:ff"), Ok(2));
+        assert_eq!(number("device:100"), Ok(3));
+    }
+
+    #[test]
+    fn connector_order_with_a_hid_child_is_refused() {
+        let error = ucsi_connector_for_node("device:62", ["device:62", "PNP0C0A:00"]).unwrap_err();
+        assert!(error.contains("PNP0C0A:00"), "{error}");
+    }
+
+    #[test]
+    fn port_node_outside_the_ucsi_device_is_refused() {
+        assert!(ucsi_connector_for_node("device:01", ["device:62"]).is_err());
+    }
 
     // Captured on the test laptop (docs/hardware-findings.md).
     const STATUS_PD_SINK: &str = "0x0000000000000001438709c2402b0000";
@@ -296,31 +293,5 @@ mod tests {
             )
             .is_err()
         );
-    }
-
-    #[test]
-    fn report_files_are_named_after_their_port() {
-        let port = PortName("port1".into());
-        let path = report_path(Path::new("/run/cablegram"), &port);
-        assert_eq!(path, Path::new("/run/cablegram/port1.json"));
-        assert_eq!(report_port(&path), Some(port));
-        assert_eq!(
-            report_port(Path::new("/run/cablegram/port1.json.tmp")),
-            None
-        );
-    }
-
-    #[test]
-    fn report_json_shape() {
-        assert_eq!(
-            serde_json::to_string(&PortPower::Disconnected).unwrap(),
-            r#"{"state":"disconnected"}"#
-        );
-        let no_pd = PortPower::NoPowerDelivery {
-            role: PowerRole::Source,
-            mode: NonPdMode::TypeC1_5A,
-        };
-        let json = serde_json::to_string(&no_pd).unwrap();
-        assert_eq!(serde_json::from_str::<PortPower>(&json).unwrap(), no_pd);
     }
 }

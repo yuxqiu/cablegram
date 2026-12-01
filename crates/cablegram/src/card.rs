@@ -3,7 +3,7 @@
 //! exposes: no cable e-marker, and USB4 links reported separately from the
 //! USB devices tunnelled through them.
 
-use cablegram_powerd::PortPower;
+use cablegram_report::PortPower;
 use ucsi::{NonPdMode, PowerRole};
 
 use crate::observation::{Device, DeviceKind, PowerReport};

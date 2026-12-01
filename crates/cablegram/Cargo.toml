@@ -7,7 +7,7 @@ description = "Shows a card at the screen edge when something is plugged into a 
 publish = false
 
 [dependencies]
-cablegram-powerd = { path = "../cablegram-powerd" }
+cablegram-report = { path = "../cablegram-report" }
 ucsi = { path = "../ucsi" }
 usbeehive = { version = "0.12.1", default-features = false, features = ["sysfs", "watch"] }
 serde_json = "1"

@@ -19,7 +19,7 @@ The flake only sees files in the git index, so `git add` new files before runnin
 
 | Layer | Command | What it covers |
 |---|---|---|
-| Unit | `cargo test` | `ucsi` decoding (including captured firmware responses); `cablegram-powerd` report logic against a fake firmware; the popup's card text, tracker timing and attribution, and side resolution |
+| Unit | `cargo test` | `ucsi` decoding (including captured firmware responses); `cablegram-report` file naming and JSON shape; `cablegram-powerd` connector mapping and report logic against a fake firmware; the popup's card text, tracker timing and attribution, and side resolution |
 | Fixture integration | `cargo test -p cablegram --test sysfs_source` | The popup's I/O layer against hand-built sysfs trees and report files, plus source → tracker → card end to end |
 | Nix (what CI runs) | `nix flake check` | Builds both packages (running their tests in the sandbox); Clippy and rustdoc on the workspace with warnings denied; rustfmt and nixfmt; and the NixOS and Home Manager modules, asserting on the generated services |
 | Headless GUI | `scripts/headless-e2e.sh` | The real `cablegram` binary in a headless sway (see below) |

@@ -253,7 +253,7 @@ mod tests {
     use super::*;
     use crate::card::Tone;
     use crate::observation::{Device, DeviceKind, Port, Report};
-    use cablegram_powerd::PortPower;
+    use cablegram_report::PortPower;
     use ucsi::{Contract, PowerRole};
 
     fn port(name: &str) -> PortName {

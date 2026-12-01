@@ -114,3 +114,55 @@ Extends "A device belongs to the latest plug whose window covers its appearance"
 - Matching the partner's PD identity: the test laptop's firmware gives none, and a dock's PD vendor often differs from its hub's.
 
 **Limits:** On firmware without the link (the test laptop), simultaneous plugs can still be mixed up. A USB-A port that isn't marked built-in can't be told apart from a USB-C one. Devices added behind a dock later get no card.
+
+## 2026-12-01: No EPR or AVS support for now
+
+**What:** `ucsi` decodes fixed, battery, variable and PPS profiles. EPR (28–48 V) and AVS profiles decode as `OtherAugmented`, and a contract on an AVS profile becomes a helper error, which the card shows as "No data".
+
+**Why:**
+- The kernel's UCSI `GET_PDOS` reads at most 7 standard-range profiles (`PDO_MAX_OBJECTS`), with no way to ask for EPR ones.
+- The test laptop's controller is PD 3.0 (`pd_version 0x0300`), and EPR needs PD 3.1 on both ends. Nothing here could test it.
+- With an EPR charger, the laptop still negotiates standard range, which cablegram shows correctly.
+
+**Revisit when:** someone reports an AVS charger showing "No data". Decoding an AVS contract's voltage (25 mV steps in the RDO) is about 20 lines. `usbpd` 3.0.0 (MIT) has a full PDO/RDO decoder, if it's worth its dependency weight by then.
+
+## 2026-12-01: The UCSI debugfs interface is unstable by policy; parse it strictly
+
+**What:** `cablegram-powerd` depends on `/sys/kernel/debug/usb/ucsi/<dev>/{command,response}`, which needs Linux 6.6 or newer (the files first appear in v6.6). `ucsi::Response::parse` accepts only the exact current format, a 16-byte response printed as `0x%016llx%016llx`.
+
+**Why:** debugfs carries no stability promise (`Documentation/filesystems/debugfs.rst`: "intended to not serve as a stable ABI to user space"). The format and the two commands used are unchanged from v6.6 through v6.18. A likely change is a longer response, since UCSI 2.x allows messages up to 256 bytes. Strict parsing turns that into a per-port error ("unexpected debugfs response"): the card shows "No data" for power, and link speeds keep working. It never shows a wrong wattage. The bit layouts decoded from a response (USB-PD PDOs and RDO, UCSI connector status) are fixed by their specifications.
+
+**Rejected:** Accepting longer responses and reading the first 16 bytes. That would hide a format change that might also have moved fields.
+
+## 2026-12-01: Find a port's UCSI connector by its position among the UCSI device's children
+
+**What:** `cablegram-powerd` finds the UCSI connector for a Type-C port by looking for the port's `firmware_node` among the ACPI child devices of the UCSI device. The children are sorted by the hex number in their `device:<hex>` names, and the connector number is the port's 1-based position. If any child has another name (it has a `_HID`), or the port's node isn't a child of the UCSI device's node, the port gets an error. This replaces reading the node's ACPI `_ADR`.
+
+**Why:** It is the kernel's own rule. `ucsi_find_fwnode` (`drivers/usb/typec/ucsi/ucsi.c`, v6.18) gives connector N the N-th child node, in the order `acpi_get_next_subnode` (`drivers/acpi/property.c`) walks them, which is registration order. `acpi_device_set_name` (`drivers/acpi/scan.c`) numbers `_HID`-less devices from one counter in that same order. The kernel never reads `_ADR`, and no spec requires firmware to set it to the connector number. It only happened to match on the test laptop (`port0` = `device:62` → 1, `port1` = `device:63` → 2; `_ADR` 1 and 2). A wrong connector shows the other port's wattage, and the connected/role check in `read_port_power` can't catch that when both ports look the same, for example with two chargers.
+
+**Rejected:**
+- `portN` → connector N+1: the `portN` index is shared by every Type-C driver.
+- Matching firmware status to sysfs state: it is ambiguous exactly when two ports look the same.
+
+**Limits:** The counter can reuse a freed number after an ACPI hot-remove. That doesn't happen to UCSI connector nodes in practice.
+
+## 2026-12-01: The report contract is its own crate
+
+**What:** `crates/cablegram-report` holds what the helper and the popup share: `PortPower` (the report file's contents), `PortName`, `REPORT_DIR`, report naming and atomic writing. Both binaries depend on it, and neither depends on the other. `cablegram-powerd`'s lib keeps only the helper's own logic.
+
+**Why:** The shared rules used to live in `cablegram-powerd`'s lib, so the popup depended on the helper crate and built its UCSI query logic without using it. Each shared rule still has one home.
+
+**Rejected:** Leaving the shared rules in the helper's lib. It works, but the dependency points from the popup to the helper for no reason.
+
+## 2026-12-01: Each process states its own plug check
+
+Replaces "'Plugged in' means a Type-C partner is present, in both processes".
+
+**What:** The shared `is_plugged` is gone. The helper and the popup each check `partner.is_some()` and say why next to the check. `cablegram-report` no longer depends on usbeehive.
+
+**Why:**
+- The two checks answer different questions, which happen to have the same answer under Type-C's definition of attached. The helper compares sysfs with the UCSI connected bit, which follows the partner. The popup decides whether a card opens, and a bare cable shouldn't open one.
+- The bug the shared function fixed (a card for a bare cable) is a popup bug on its own. `cable_without_partner_is_not_a_plug` (`crates/cablegram/tests/sysfs_source.rs`) catches it. A shared function didn't: changing it to `is_connected()` would have broken both sides without a failing test.
+- A file-format crate shouldn't change when usbeehive's sysfs model does.
+
+**Rejected:** Keeping the shared function, in the report crate or a crate of its own.

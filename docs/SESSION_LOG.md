@@ -86,3 +86,11 @@
   - Nix files are formatted with nixfmt, with a check.
 - Removed `shell.nix`. The dev shell is in `flake.nix` and includes the e2e tools; `scripts/headless-e2e.sh` runs inside `nix develop`.
 - All checks pass: 74 tests, `nix flake check`, the e2e script and actionlint.
+
+## 2026-12-01 09:00 UTC
+
+- The helper now finds a port's UCSI connector the way the kernel does: the port's position among the UCSI device's ACPI children, sorted by `device:<hex>` number. It fails if a child has a `_HID` name. The old `_ADR` read matched on the test laptop only by convention. The doc comment's claim of a `reg` fallback was wrong for v6.18 and is gone.
+- Pure rule `ucsi_connector_for_node` with 3 tests. The order test was shown to fail when the sort is by name rather than by number. The sysfs I/O, run as a shell check on the live machine, gives the same mapping as before. The real binary still needs a root run.
+- README: Linux 6.6 requirement. DECISIONS: debugfs stability and the connector mapping.
+- Split the helper/popup contract into `crates/cablegram-report`; `cablegram` no longer depends on `cablegram-powerd`. Tests unchanged (77), clippy, doc and fmt clean.
+- Removed the shared `is_plugged`: each process checks `partner.is_some()` with its own reason; `cablegram-report` is now only the file contract (DECISIONS, replacing the 'plugged in' entry).

@@ -5,9 +5,9 @@
 use std::collections::BTreeMap;
 use std::time::Instant;
 
-use cablegram_powerd::PortPower;
+use cablegram_report::PortPower;
 
-pub use cablegram_powerd::PortName;
+pub use cablegram_report::PortName;
 
 /// Stable identity of a device while it stays plugged in.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -24,7 +24,8 @@ pub struct Observation {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Port {
-    /// `cablegram_powerd::is_plugged`: a partner is attached.
+    /// A Type-C partner (the device at the other end) is attached. A cable
+    /// alone isn't a plug: nothing is on the far end to show a card for.
     pub plugged: bool,
     /// The firmware's `physical_location/horizontal_position`, if any.
     pub firmware_position: Option<String>,

@@ -11,7 +11,8 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
-use cablegram_powerd::{PortName, PortPower, SysfsPort, read_port_power, write_report};
+use cablegram_powerd::{SysfsPort, read_port_power, ucsi_connector_for_node};
+use cablegram_report::{PortName, PortPower, write_report};
 use clap::Parser;
 use ucsi::{Command, Connector, PowerRole, Response};
 use usbeehive::watch::{WaitResult, Watcher, WatcherConfig};
@@ -27,7 +28,7 @@ const DEBOUNCE: Duration = Duration::from_millis(500);
 
 #[derive(Parser)]
 struct Args {
-    #[arg(long, default_value = cablegram_powerd::REPORT_DIR)]
+    #[arg(long, default_value = cablegram_report::REPORT_DIR)]
     output_dir: PathBuf,
     /// Write the reports once and exit instead of watching for changes.
     #[arg(long)]
@@ -104,10 +105,18 @@ fn publish(
     Ok(())
 }
 
+/// The power report for one `/sys/class/typec` port. Starting from the
+/// sysfs port, it finds the same socket in the firmware's terms: its UCSI
+/// connector number and the debugfs files of the UCSI device that owns it.
+/// It then asks the firmware about that connector. What sysfs says is
+/// plugged in is passed along so `read_port_power` can reject a firmware
+/// answer that disagrees with it.
 fn port_power(port: &TypeCPort) -> Result<PortPower, String> {
     let connector = ucsi_connector(&port.sysfs_path)?;
     let debugfs_dir = ucsi_debugfs_dir(&port.sysfs_path)?;
-    let sysfs = if cablegram_powerd::is_plugged(port) {
+    // The firmware's connected bit follows the partner (the device at the
+    // other end), not a bare cable, so sysfs is compared on the same terms.
+    let sysfs = if port.partner.is_some() {
         match port.current_power_role().as_str() {
             "sink" => SysfsPort::Plugged(PowerRole::Sink),
             "source" => SysfsPort::Plugged(PowerRole::Source),
@@ -119,22 +128,37 @@ fn port_power(port: &TypeCPort) -> Result<PortPower, String> {
     read_port_power(connector, sysfs, |cmd| send_command(&debugfs_dir, cmd))
 }
 
-/// The UCSI connector behind a Type-C port. The kernel gives connector N
-/// the N-th child firmware node of the UCSI device, or the child whose
-/// `reg` property is N − 1 (`ucsi.c`, `ucsi_find_fwnode`), and exposes that
-/// node as the port's `firmware_node`. This reads the node's ACPI `_ADR`,
-/// which equals that position on the test laptop (`port0` → 1, `port1` → 2);
-/// other firmware may number differently `[unverified]`. A wrong mapping is
-/// caught by the connected and power-role check in `read_port_power`
-/// whenever the ports differ in either.
+/// The UCSI connector behind a Type-C port: the port's `firmware_node` is
+/// one of the ACPI child devices of the UCSI device, and its position among
+/// them is the connector number (`ucsi_connector_for_node`). ACPI child
+/// devices are the subdirectories with a `path` file (the namespace path);
+/// `power/` and `wakeup/` have none.
 fn ucsi_connector(port_dir: &Path) -> Result<Connector, String> {
-    let adr_file = port_dir.join("firmware_node/adr");
-    let text = fs::read_to_string(&adr_file).map_err(|e| format!("{}: {e}", adr_file.display()))?;
-    text.trim()
-        .strip_prefix("0x")
-        .and_then(|hex| u8::from_str_radix(hex, 16).ok())
-        .and_then(Connector::new)
-        .ok_or_else(|| format!("no UCSI connector for _ADR {:?}", text.trim()))
+    let canonical =
+        |link: PathBuf| fs::canonicalize(&link).map_err(|e| format!("{}: {e}", link.display()));
+    let port_node = canonical(port_dir.join("firmware_node"))?;
+    let ucsi_node = canonical(port_dir.join("device/firmware_node"))?;
+    if port_node.parent() != Some(ucsi_node.as_path()) {
+        return Err(format!(
+            "{} isn't a child of the UCSI device's node {}",
+            port_node.display(),
+            ucsi_node.display()
+        ));
+    }
+    let mut children = Vec::new();
+    for entry in fs::read_dir(&ucsi_node).map_err(|e| format!("{}: {e}", ucsi_node.display()))? {
+        let entry = entry.map_err(|e| format!("{}: {e}", ucsi_node.display()))?;
+        // `file_type` doesn't follow symlinks, so `physical_node` and
+        // `subsystem` links are skipped.
+        if entry.file_type().is_ok_and(|t| t.is_dir()) && entry.path().join("path").exists() {
+            children.push(entry.file_name().to_string_lossy().into_owned());
+        }
+    }
+    let port_name = port_node
+        .file_name()
+        .map(|n| n.to_string_lossy())
+        .unwrap_or_default();
+    ucsi_connector_for_node(&port_name, children.iter().map(String::as_str))
 }
 
 /// The debugfs directory of the UCSI device that owns the port: named after
