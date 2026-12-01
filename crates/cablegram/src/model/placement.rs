@@ -1,6 +1,7 @@
-//! Which screen edge each port's card goes on.
+//! Where the cards go: which monitors show them, and which screen edge each
+//! port's card takes.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::str::FromStr;
 
@@ -58,6 +59,27 @@ impl fmt::Display for SideError {
             SideError::NoSuchPort(port) => {
                 write!(f, "--side {port}: there is no /sys/class/typec/{port}")
             }
+        }
+    }
+}
+
+/// Which monitors show the cards.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Monitors {
+    /// Every connected monitor: a card shows wherever the user looks, such
+    /// as on a monitor that was just plugged in.
+    All,
+    /// Only the monitors with these connector names (e.g. `eDP-1`).
+    Named(BTreeSet<String>),
+}
+
+impl Monitors {
+    /// Whether a monitor with connector name `connector` (unknown: `None`)
+    /// shows the cards.
+    pub fn includes(&self, connector: Option<&str>) -> bool {
+        match self {
+            Monitors::All => true,
+            Monitors::Named(names) => connector.is_some_and(|name| names.contains(name)),
         }
     }
 }
@@ -129,6 +151,16 @@ mod tests {
         let sides = resolve_sides(&fw, &overrides).unwrap();
         assert_eq!(sides.side(&port("port0")), Some(Side::Left));
         assert_eq!(sides.side(&port("port1")), Some(Side::Right));
+    }
+
+    #[test]
+    fn monitors_are_all_or_the_named_ones() {
+        assert!(Monitors::All.includes(Some("DP-3")));
+        assert!(Monitors::All.includes(None));
+        let laptop = Monitors::Named(BTreeSet::from(["eDP-1".to_string()]));
+        assert!(laptop.includes(Some("eDP-1")));
+        assert!(!laptop.includes(Some("DP-3")));
+        assert!(!laptop.includes(None));
     }
 
     #[test]

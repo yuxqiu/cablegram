@@ -1,7 +1,7 @@
-//! The cards on screen: one layer-shell window per screen edge, holding a
-//! column of cards stacked from the bottom. Windows take no keyboard focus
-//! and let clicks through. `blur_probe` asks the compositor whether it can
-//! blur behind them.
+//! The cards on screen: on each chosen monitor, one layer-shell window per
+//! screen edge, holding a column of cards stacked from the bottom. Windows
+//! take no keyboard focus and let clicks through. `blur_probe` asks the
+//! compositor whether it can blur behind them.
 
 pub mod blur_probe;
 
@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use cablegram::model::backdrop::Backdrop;
 use cablegram::model::card::{Card, LINE_CHARS, Tone};
 use cablegram::model::observation::PortName;
-use cablegram::model::placement::Side;
+use cablegram::model::placement::{Monitors, Side};
 use gtk4::{self as gtk, prelude::*};
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 
@@ -28,29 +28,18 @@ const FADE_OUT_MS: u32 = 350;
 // `.padding(.horizontal, 15).padding(.vertical, 10)`, and the headline is
 // its 15 pt. The 10 pt detail text (CablePeek: 11 pt), the stacking gap,
 // the line gaps, the dark fill and the marker colours (Apple's system green
-// and orange) are design choices, as is the fill of a blurred card: a little
-// lighter than the plain one, so the blur shows, and still dark enough to keep
-// the text readable over a busy background.
+// and orange) are design choices. The fill's opacity comes from the model
+// (`Backdrop::fill`).
 const CARD_GAP: i32 = 8;
 const MARKER_GAP: i32 = 11;
 
 const CSS: &str = r#"
 window.cablegram { background: transparent; }
 .card {
-  background: alpha(#1c1c1e, 0.86);
   border: 1px solid alpha(white, 0.12);
   border-radius: 14px;
   padding: 10px 15px;
   color: white;
-}
-/* CablePeek's cards are blurred too (`.ultraThinMaterial`, or `.glassEffect`
-   on macOS 26). The compositor picks the blur's strength; this radius only
-   has to reach GTK's threshold for asking it: a blur node of radius 20
-   (BACKGROUND_BLUR_THRESHOLD, gsk/gskblurutils.c), which GTK builds from
-   blur(10px) (radius twice the CSS value, gtk/gtkcssfiltervalue.c). */
-window.cablegram.blurred .card {
-  background: alpha(#1c1c1e, 0.8);
-  backdrop-filter: blur(10px);
 }
 .headline { font-size: 15pt; font-weight: 600; font-feature-settings: "tnum"; }
 .detail { font-size: 10pt; color: alpha(white, 0.68); }
@@ -60,7 +49,34 @@ window.cablegram.blurred .card {
 .tone-neutral .marker { background: alpha(white, 0.45); }
 "#;
 
+/// The card's fill at `backdrop`'s opacity, and for a blurred card the blur
+/// behind it. CablePeek's cards are blurred too (`.ultraThinMaterial`, or
+/// `.glassEffect` on macOS 26). The compositor picks the blur's strength; the
+/// radius only has to reach GTK's threshold for asking it: a blur node of
+/// radius 20 (`BACKGROUND_BLUR_THRESHOLD`, gsk/gskblurutils.c), which GTK
+/// builds from `blur(10px)` (radius twice the CSS value,
+/// gtk/gtkcssfiltervalue.c).
+fn card_fill_css(backdrop: Backdrop) -> String {
+    let blur = match backdrop {
+        Backdrop::Plain => "",
+        Backdrop::Blurred { .. } => " backdrop-filter: blur(10px);",
+    };
+    format!(
+        ".card {{ background: alpha(#1c1c1e, {});{blur} }}",
+        backdrop.fill()
+    )
+}
+
 pub struct Overlay {
+    monitors: Monitors,
+    screens: Vec<Screen>,
+    /// The cards on screen, so a monitor that appears shows them too.
+    showing: BTreeMap<PortName, (Side, Card)>,
+}
+
+/// The cards on one monitor.
+struct Screen {
+    monitor: gtk::gdk::Monitor,
     edges: EdgeWindows,
     cards: BTreeMap<PortName, CardWidget>,
 }
@@ -94,26 +110,136 @@ struct CardWidget {
 }
 
 impl Overlay {
-    pub fn new(backdrop: Backdrop) -> Self {
+    pub fn new(backdrop: Backdrop, monitors: Monitors) -> Self {
+        let css = format!("{CSS}{}", card_fill_css(backdrop));
         let provider = gtk::CssProvider::new();
-        provider.load_from_string(CSS);
-        let display = gtk::gdk::Display::default().expect("GTK is initialised with a display");
+        provider.load_from_string(&css);
         gtk::style_context_add_provider_for_display(
-            &display,
+            &display(),
             &provider,
             gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
         );
-        Overlay {
-            edges: EdgeWindows {
-                left: EdgeWindow::new(Side::Left, backdrop),
-                right: EdgeWindow::new(Side::Right, backdrop),
-            },
+        let mut overlay = Overlay {
+            monitors,
+            screens: Vec::new(),
+            showing: BTreeMap::new(),
+        };
+        overlay.sync_monitors();
+        overlay
+    }
+
+    /// Matches the screens to the monitors connected now: a monitor that
+    /// appeared gets its windows and the cards on screen; one that went
+    /// away loses its windows. Called again whenever the monitors change.
+    pub fn sync_monitors(&mut self) {
+        let list = display().monitors();
+        let connected: Vec<gtk::gdk::Monitor> = monitors_in(&list, 0..list.n_items()).collect();
+        let chosen: Vec<gtk::gdk::Monitor> = connected
+            .iter()
+            .filter(|monitor| self.monitors.includes(monitor.connector().as_deref()))
+            .cloned()
+            .collect();
+        self.screens.retain(|screen| {
+            let connected = chosen.contains(&screen.monitor);
+            if !connected {
+                screen.close();
+            }
+            connected
+        });
+        for monitor in chosen {
+            if self.screens.iter().any(|screen| screen.monitor == monitor) {
+                continue;
+            }
+            let mut screen = Screen::new(monitor);
+            for (port, (side, card)) in &self.showing {
+                screen.show(port, *side, card);
+            }
+            self.screens.push(screen);
+        }
+        if self.screens.is_empty() {
+            let names: Vec<String> = connected
+                .iter()
+                .map(|monitor| {
+                    monitor
+                        .connector()
+                        .map_or("(no name yet)".into(), String::from)
+                })
+                .collect();
+            eprintln!(
+                "cablegram: no chosen monitor is connected (connected: {}); cards show once one is",
+                names.join(", ")
+            );
+        }
+    }
+
+    /// Shows `card` for `port` on the `side` edge of every chosen monitor,
+    /// or updates the one shown.
+    pub fn show(&mut self, port: &PortName, side: Side, card: &Card) {
+        self.showing.insert(port.clone(), (side, card.clone()));
+        for screen in &mut self.screens {
+            screen.show(port, side, card);
+        }
+    }
+
+    pub fn hide(&mut self, port: &PortName) {
+        self.showing.remove(port);
+        for screen in &self.screens {
+            screen.hide(port);
+        }
+    }
+}
+
+fn display() -> gtk::gdk::Display {
+    gtk::gdk::Display::default().expect("GTK is initialised with a display")
+}
+
+/// The monitors at `positions` in GDK's monitor list.
+fn monitors_in(
+    list: &gtk::gio::ListModel,
+    positions: std::ops::Range<u32>,
+) -> impl Iterator<Item = gtk::gdk::Monitor> + '_ {
+    positions.filter_map(|i| list.item(i).and_downcast::<gtk::gdk::Monitor>())
+}
+
+/// Calls `on_change` whenever a monitor is plugged in or out, and whenever
+/// one learns its connector name: GDK lists a new monitor before its
+/// `wl_output` sends the name (`gdk_wayland_display_add_output`,
+/// gdk/wayland/gdkmonitor-wayland.c), and `--monitor` matches by name.
+pub fn watch_monitors(on_change: impl Fn() + Clone + 'static) {
+    let watch_name = {
+        let on_change = on_change.clone();
+        move |monitor: gtk::gdk::Monitor| {
+            let on_change = on_change.clone();
+            monitor.connect_connector_notify(move |_| on_change());
+        }
+    };
+    let list = display().monitors();
+    monitors_in(&list, 0..list.n_items()).for_each(&watch_name);
+    list.connect_items_changed(move |list, position, _removed, added| {
+        monitors_in(list, position..position + added).for_each(&watch_name);
+        on_change();
+    });
+}
+
+impl Screen {
+    fn new(monitor: gtk::gdk::Monitor) -> Self {
+        let edges = EdgeWindows {
+            left: EdgeWindow::new(Side::Left, &monitor),
+            right: EdgeWindow::new(Side::Right, &monitor),
+        };
+        Screen {
+            monitor,
+            edges,
             cards: BTreeMap::new(),
         }
     }
 
-    /// Shows `card` for `port` on the `side` edge, or updates the one shown.
-    pub fn show(&mut self, port: &PortName, side: Side, card: &Card) {
+    fn close(&self) {
+        self.edges.left.window.destroy();
+        self.edges.right.window.destroy();
+    }
+
+    fn show(&mut self, port: &PortName, side: Side, card: &Card) {
         let edge = self.edges.get(side);
         if !self.cards.contains_key(port) {
             let widget = CardWidget::new(side);
@@ -136,7 +262,7 @@ impl Overlay {
         self.cards[port].update(card);
     }
 
-    pub fn hide(&mut self, port: &PortName) {
+    fn hide(&self, port: &PortName) {
         if let Some(widget) = self.cards.get(port) {
             widget
                 .revealer
@@ -148,14 +274,11 @@ impl Overlay {
 }
 
 impl EdgeWindow {
-    fn new(side: Side, backdrop: Backdrop) -> Self {
+    fn new(side: Side, monitor: &gtk::gdk::Monitor) -> Self {
         let window = gtk::Window::new();
         window.add_css_class("cablegram");
-        match backdrop {
-            Backdrop::Plain => {}
-            Backdrop::Blurred => window.add_css_class("blurred"),
-        }
         window.init_layer_shell();
+        window.set_monitor(Some(monitor));
         window.set_namespace(Some("cablegram"));
         window.set_layer(Layer::Overlay);
         window.set_keyboard_mode(KeyboardMode::None);
@@ -183,19 +306,27 @@ impl EdgeWindow {
     /// an invisible one (a hidden revealer keeps its size while visible),
     /// and hides the window if no other card is showing, so no empty
     /// surface lingers.
+    /// The handler holds the window and column weakly: it lives in the
+    /// revealer, inside them, and a strong reference would keep a closed
+    /// monitor's windows alive.
     fn hide_when_empty(&self, revealer: &gtk::Revealer) {
-        let window = self.window.clone();
-        let column = self.column.clone();
+        let window = self.window.downgrade();
+        let column = self.column.downgrade();
         revealer.connect_child_revealed_notify(move |revealer| {
             if revealer.is_child_revealed() {
                 return;
             }
+            let (Some(window), Some(column)) = (window.upgrade(), column.upgrade()) else {
+                return;
+            };
             revealer.set_visible(false);
             let mut child = column.first_child();
             while let Some(widget) = child {
+                // A card still fading out has `reveals_child` false but
+                // `is_child_revealed` true until its fade ends.
                 if widget
                     .downcast_ref::<gtk::Revealer>()
-                    .is_some_and(|r| r.reveals_child())
+                    .is_some_and(|r| r.reveals_child() || r.is_child_revealed())
                 {
                     return;
                 }

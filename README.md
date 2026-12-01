@@ -36,10 +36,14 @@ services.cablegram = {
 Port names are the ones in `/sys/class/typec`. If cablegram can't tell which
 side a port is on, it refuses to start and says which `sides` entry to add.
 
-`blur = true;` blurs what is behind the cards. It needs GTK 4.24 and a
-compositor that supports background blur for apps: niri 26.04, Hyprland 0.56
-or KDE Plasma 6.7 and newer, not Sway. Where blur isn't possible, cablegram
-logs why and draws the usual cards.
+Cards show on every monitor, including one you plug in. To keep them to
+some, list their connector names: `monitors = [ "eDP-1" ];`.
+
+`blur.enable = true;` blurs what is behind the cards, and `blur.opacity`
+(0 to 1, default 0.8) sets how opaque they are over it. Blur needs GTK 4.24
+and a compositor that supports background blur for apps: niri 26.04,
+Hyprland 0.56 or KDE Plasma 6.7 and newer, not Sway. Where blur isn't
+possible, cablegram logs why and draws the usual cards.
 
 ## Build from source
 
@@ -48,7 +52,7 @@ You need Rust 1.89 or newer, `pkg-config`, libudev, GTK 4 and gtk4-layer-shell.
 ```sh
 cargo build --release
 sudo ./target/release/cablegram-powerd &    # optional: charging power
-./target/release/cablegram --side port0=left --side port1=right   # add --blur for blur
+./target/release/cablegram --side port0=left --side port1=right   # also: --blur, --blur-opacity, --monitor
 ```
 
 Prebuilt binaries for x86_64 and aarch64 are attached to each GitHub

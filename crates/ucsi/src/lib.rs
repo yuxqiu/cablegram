@@ -325,8 +325,6 @@ impl Pdo {
 /// The power contract the sink agreed to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Contract {
-    /// 1-based position of the selected PDO in the source's list.
-    object_position: u8,
     voltage_mv: u32,
     current_ma: u32,
 }
@@ -413,14 +411,9 @@ impl Contract {
             other => return Err(ContractError::VoltageNotDetermined(other)),
         };
         Ok(Self {
-            object_position,
             voltage_mv,
             current_ma,
         })
-    }
-
-    pub fn object_position(&self) -> u8 {
-        self.object_position
     }
 
     pub fn power_mw(&self) -> u32 {
@@ -785,7 +778,6 @@ mod tests {
         assert_eq!(
             c,
             Contract {
-                object_position: 4,
                 voltage_mv: 20000,
                 current_ma: 4500
             }
@@ -808,7 +800,6 @@ mod tests {
         assert_eq!(
             c,
             Contract {
-                object_position: 4,
                 voltage_mv: 20000,
                 current_ma: 4500
             }
@@ -836,7 +827,6 @@ mod tests {
         assert_eq!(
             Contract::negotiated(rdo, &pdos).unwrap(),
             Contract {
-                object_position: 2,
                 voltage_mv: 9000,
                 current_ma: 2000
             }

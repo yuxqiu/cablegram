@@ -7,14 +7,66 @@
 //! the chain itself before asking for blur.
 
 use std::fmt;
+use std::str::FromStr;
 
 /// How the cards' background is drawn.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Backdrop {
-    /// A nearly opaque fill, readable over anything.
+    /// A nearly opaque fill (`FillOpacity::PLAIN`), readable over anything.
     Plain,
-    /// A lighter fill over the compositor's blur of what is behind the card.
-    Blurred,
+    /// A fill of opacity `fill` over the compositor's blur of what is
+    /// behind the card.
+    Blurred { fill: FillOpacity },
+}
+
+/// The opacity of a blurred card's fill, from 0 (clear) to 1 (opaque).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FillOpacity(f32);
+
+impl Backdrop {
+    /// How opaque the card's fill is.
+    pub fn fill(self) -> FillOpacity {
+        match self {
+            Backdrop::Plain => FillOpacity::PLAIN,
+            Backdrop::Blurred { fill } => fill,
+        }
+    }
+}
+
+impl FillOpacity {
+    /// A plain card's fill: nearly opaque, readable over anything. A design
+    /// choice.
+    pub const PLAIN: FillOpacity = FillOpacity(0.86);
+
+    /// The default: the user's choice of 0.8 or more, so a card stays
+    /// readable over a busy background for anyone who just turns blur on.
+    pub const DEFAULT: FillOpacity = FillOpacity(0.8);
+
+    pub fn value(self) -> f32 {
+        self.0
+    }
+}
+
+impl fmt::Display for FillOpacity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl FromStr for FillOpacity {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, String> {
+        let value: f32 = text
+            .trim()
+            .parse()
+            .map_err(|_| format!("{text:?} isn't a number"))?;
+        if (0.0..=1.0).contains(&value) {
+            Ok(FillOpacity(value))
+        } else {
+            Err(format!("{value} is outside 0 to 1"))
+        }
+    }
 }
 
 /// What the compositor offers for blurring behind a surface.
@@ -113,6 +165,23 @@ mod tests {
     use super::*;
 
     const GTK: (u32, u32) = GTK_WITH_BACKGROUND_EFFECT;
+
+    #[test]
+    fn fill_opacity_is_a_number_from_0_to_1() {
+        assert_eq!(
+            "0.8".parse::<FillOpacity>().map(FillOpacity::value),
+            Ok(0.8)
+        );
+        assert_eq!("1".parse::<FillOpacity>().map(FillOpacity::value), Ok(1.0));
+        // As Nix prints a float.
+        assert_eq!(
+            "0.650000".parse::<FillOpacity>().map(FillOpacity::value),
+            Ok(0.65)
+        );
+        assert!("1.2".parse::<FillOpacity>().is_err());
+        assert!("-0.1".parse::<FillOpacity>().is_err());
+        assert!("high".parse::<FillOpacity>().is_err());
+    }
 
     #[test]
     fn gtk_4_24_and_later_pass_blur_on() {

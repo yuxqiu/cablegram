@@ -291,3 +291,21 @@ Replaces the storage-first rule from CablePeek (the slowest drive headed the car
 **Why:** The user asked for the code that drives the UI to be separate from the UI itself, and chose the MVC names. Data flows one way, input to model to view, and the folder names say which layer a file belongs to: `model/` is what the unit tests cover, `input/` what the fixture tests drive, and `view/` the only code that touches GTK or Wayland.
 
 **Rejected:** `rules/` or `decide/` for the model: the user preferred the conventional MVC name, which also lets the observation types live with the rules over them.
+
+## 2026-12-01: Cards show on every monitor by default
+
+**What:** The popup keeps one pair of edge windows per chosen monitor (`gtk4-layer-shell`'s `set_monitor`) and shows every card on each. It follows the monitor list as it changes: a monitor plugged in gets its windows and the cards on screen, one unplugged loses them. `--monitor <connector>` (Home Manager: `services.cablegram.monitors`) limits the cards to the named monitors; with none named, all show them (`model::placement::Monitors`). A monitor is matched again when it learns its connector name: GDK lists a new monitor before its `wl_output` sends the name (`gdk_wayland_display_add_output`, gdk/wayland/gdkmonitor-wayland.c), so a named monitor plugged in later would otherwise never be picked up. A compositor whose `wl_output` is older than version 4 sends no names; then `--monitor` matches nothing, and the log lists the connected monitors with "(no name yet)".
+
+**Why:** The user saw cards only on the laptop's screen after plugging in a monitor. With no monitor set, the compositor picks one when the surface maps, usually the focused output, so where a card appeared depended on focus. The user chose every monitor as the default: a card shows wherever they look, including on the monitor that was just plugged in.
+
+**Rejected:**
+- The built-in screen only: the card is about a socket on the laptop, but with the lid closed or the eyes on an external monitor, it goes unseen.
+- The focused monitor: what happened before, without a guarantee.
+
+## 2026-12-01: A blurred card's opacity is an option
+
+**What:** `--blur-opacity` (Home Manager: `services.cablegram.blur.opacity`, 0 to 1, default 0.8) sets the fill of a blurred card. In Home Manager, `blur` became `{ enable; opacity; }`, so 0.1.0's `blur = true` is now `blur.enable = true`.
+
+**Why:** The user asked for it. How much blur shows through is a matter of taste and of what is usually behind the cards. The default stays at the user's earlier choice of 0.8 or more, and lives only in `FillOpacity::DEFAULT`: the Home Manager option is unset by default and passes `--blur-opacity` only when set.
+
+**Rejected:** Keeping `blur` a boolean with a separate `blurOpacity`: Home Manager options group a feature's settings under one attribute, and 0.1.0 is hours old. No compatibility shim, per the project's rules.

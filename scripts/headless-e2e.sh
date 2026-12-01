@@ -88,8 +88,8 @@ export WAYLAND_DISPLAY
 # changed, and the highest and lowest changed rows (-1 -1 if none). A card's
 # dark fill differs from the background by about 27 luminance levels, so a
 # difference above 8 counts as changed.
-measure() { # shot side
-  python3 - "$OUT/idle.png" "$OUT/$1.png" "$2" <<'EOF'
+measure() { # shot side [idle shot, default idle]
+  python3 - "$OUT/${3:-idle}.png" "$OUT/$1.png" "$2" <<'EOF'
 import sys
 from PIL import Image, ImageChops
 idle, now, side = Image.open(sys.argv[1]).convert("RGB"), Image.open(sys.argv[2]).convert("RGB"), sys.argv[3]
@@ -103,13 +103,13 @@ EOF
 changed() { measure "$@" | cut -d' ' -f1; }
 bottom() { measure "$@" | cut -d' ' -f3; }
 height() { measure "$@" | awk '{ print $3 - $2 }'; }
-expect_card() { # shot side
-  local n; n=$(changed "$1" "$2")
+expect_card() { # shot side [idle shot]
+  local n; n=$(changed "$@")
   (( n > 5000 )) || fail "$1: expected a card on the $2 edge, $n pixels changed"
   echo "ok: $1 shows a card on the $2 edge ($n px)"
 }
-expect_none() { # shot side
-  local n; n=$(changed "$1" "$2")
+expect_none() { # shot side [idle shot]
+  local n; n=$(changed "$@")
   (( n == 0 )) || fail "$1: expected nothing on the $2 edge, $n pixels changed"
   echo "ok: $1 has nothing on the $2 edge"
 }
@@ -357,7 +357,77 @@ kill "$NIRI_PID"
 wait "$NIRI_PID" 2>/dev/null || true
 NIRI_PID=
 
-# 8. A port that appears after startup has no side yet: the popup exits with
+# 8. Monitors. Every monitor shows the cards, including one plugged in while
+#    the popup runs (the headless sway adds a second output on request);
+#    --monitor limits them to the named one. Each output is captured on its
+#    own (grim -o) against its own idle shot.
+# swaymsg finds the headless sway by its IPC socket in our runtime directory.
+SWAYSOCK=$(ls "$XDG_RUNTIME_DIR"/sway-ipc.*.sock 2>/dev/null | head -1)
+[[ -n "$SWAYSOCK" ]] || fail "monitors: no sway IPC socket in $XDG_RUNTIME_DIR"
+export SWAYSOCK
+outputs() {
+  local json
+  json=$(swaymsg -t get_outputs -r) || fail "monitors: swaymsg failed"
+  python3 -c 'import json, sys; print(" ".join(o["name"] for o in json.load(sys.stdin)))' <<<"$json"
+}
+start_popup --side port0=left
+wait_for_log "cablegram: ready" >/dev/null
+first=$(outputs)
+swaymsg create_output >/dev/null
+for _ in $(seq $((WAIT_LIMIT * 20))); do
+  [[ $(outputs | wc -w) == 2 ]] && break
+  sleep 0.05
+done
+second=$(outputs | tr ' ' '\n' | grep -vx "$first") || fail "monitors: sway added no second output"
+grim -o "$first" "$OUT/idle-first.png"
+grim -o "$second" "$OUT/idle-second.png"
+plug_stick
+shown_at=$(wait_for_log "port0: 480 Mb/s")
+sleep_until "$(echo "$shown_at + $SLIDE_IN + $SETTLE_FRAME" | bc -l)"
+grim -o "$first" "$OUT/all-first.png"
+grim -o "$second" "$OUT/all-second.png"
+expect_card all-first left idle-first
+expect_card all-second left idle-second
+echo "ok: the card shows on every monitor, including one added while the popup runs"
+stop_popup
+unplug_stick
+start_popup --side port0=left --monitor "$second"
+wait_for_log "cablegram: ready" >/dev/null
+plug_stick
+shown_at=$(wait_for_log "port0: 480 Mb/s")
+sleep_until "$(echo "$shown_at + $SLIDE_IN + $SETTLE_FRAME" | bc -l)"
+grim -o "$first" "$OUT/named-first.png"
+grim -o "$second" "$OUT/named-second.png"
+expect_none named-first left idle-first
+expect_card named-second left idle-second
+echo "ok: --monitor $second shows the card there only"
+stop_popup
+unplug_stick
+#    A named monitor plugged in while the popup runs: GDK lists it before it
+#    knows its name, so it must be matched once the name arrives. Sway names
+#    headless outputs in order, so the next one's name is known ahead.
+third="HEADLESS-$(( $(outputs | wc -w) + 1 ))"
+start_popup --side port0=left --monitor "$third"
+wait_for_log "cablegram: ready" >/dev/null
+before=$(outputs)
+swaymsg create_output >/dev/null
+for _ in $(seq $((WAIT_LIMIT * 20))); do
+  [[ $(outputs | wc -w) == $(( $(wc -w <<<"$before") + 1 )) ]] && break
+  sleep 0.05
+done
+added=$(outputs | tr ' ' '\n' | grep -vxF -f <(tr ' ' '\n' <<<"$before")) || fail "monitors: sway added no third output"
+[[ "$added" == "$third" ]] || fail "monitors: sway named the new output $added, not $third"
+grim -o "$third" "$OUT/idle-third.png"
+plug_stick
+shown_at=$(wait_for_log "port0: 480 Mb/s")
+sleep_until "$(echo "$shown_at + $SLIDE_IN + $SETTLE_FRAME" | bc -l)"
+grim -o "$third" "$OUT/named-hotplug.png"
+expect_card named-hotplug left idle-third
+echo "ok: --monitor $third picks up that monitor when it is plugged in later"
+stop_popup
+unplug_stick
+
+# 9. A port that appears after startup has no side yet: the popup exits with
 #    status 1, so its service restarts it and placement runs again.
 start_popup --side port0=left
 wait_for_log "cablegram: ready" >/dev/null

@@ -325,7 +325,6 @@ mod tests {
         let contract = contract.contract();
         assert_eq!(role, PowerRole::Sink);
         assert_eq!(contract.power_mw(), 90_000);
-        assert_eq!(contract.object_position(), 4);
         assert_eq!(source_pdos.as_slice().len(), 4);
         assert_eq!(
             sent,

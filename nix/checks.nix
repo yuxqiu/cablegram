@@ -28,15 +28,19 @@ let
   };
   powerdUnit = nixos.config.systemd.units."cablegram-powerd.service".unit;
 
-  # Home Manager isn't an input; its `systemd.user.services` option is
-  # stubbed so the module's own logic is what gets checked.
-  popupService =
+  # Home Manager isn't an input; its `systemd.user.services` and
+  # `assertions` options are stubbed so the module's own logic is what gets
+  # checked.
+  popupConfig =
     settings:
     (lib.evalModules {
       specialArgs = { inherit pkgs; };
       modules = [
         self.homeManagerModules.default
-        { options.systemd.user.services = lib.mkOption { type = lib.types.attrsOf lib.types.anything; }; }
+        {
+          options.systemd.user.services = lib.mkOption { type = lib.types.attrsOf lib.types.anything; };
+          options.assertions = lib.mkOption { type = lib.types.listOf lib.types.anything; };
+        }
         {
           services.cablegram = {
             enable = true;
@@ -44,7 +48,10 @@ let
           // settings;
         }
       ];
-    }).config.systemd.user.services.cablegram;
+    }).config;
+  popupService = settings: (popupConfig settings).systemd.user.services.cablegram;
+  failedAssertions =
+    settings: builtins.filter (check: !check.assertion) (popupConfig settings).assertions;
   sides = {
     port0 = "right";
     port1 = "left";
@@ -52,7 +59,18 @@ let
   plainService = popupService { inherit sides; };
   blurredService = popupService {
     inherit sides;
-    blur = true;
+    blur = {
+      enable = true;
+      opacity = 0.65;
+    };
+  };
+  blurredDefaultService = popupService {
+    inherit sides;
+    blur.enable = true;
+  };
+  laptopOnlyService = popupService {
+    inherit sides;
+    monitors = [ "eDP-1" ];
   };
 
   # Workspace-wide checks reuse the cablegram package's sources, vendored
@@ -126,7 +144,20 @@ in
         );
     in
     assert plainService.Service.ExecStart == expected [ ];
-    assert blurredService.Service.ExecStart == expected [ "--blur" ];
+    assert
+      blurredService.Service.ExecStart == expected [
+        "--blur"
+        "--blur-opacity"
+        "0.650000"
+      ];
+    assert blurredDefaultService.Service.ExecStart == expected [ "--blur" ];
+    assert failedAssertions { blur.enable = true; } == [ ];
+    assert failedAssertions { blur.opacity = 0.6; } != [ ];
+    assert
+      laptopOnlyService.Service.ExecStart == expected [
+        "--monitor"
+        "eDP-1"
+      ];
     assert plainService.Install.WantedBy == [ "graphical-session.target" ];
     assert plainService.Service.RestartPreventExitStatus == 2;
     pkgs.runCommand "cablegram-home-manager-module" { } "touch $out";

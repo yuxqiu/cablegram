@@ -6,6 +6,8 @@
 //! A card is built in two steps: `CardFacts::new` decides what is true for
 //! the port, and `CardFacts::render` words it, in one fixed order.
 
+use std::fmt;
+
 use cablegram_report::PortPower;
 use ucsi::{NonPdMode, Pdo, PowerRole};
 
@@ -21,6 +23,19 @@ pub struct Card {
     /// at 90 W". A line breaks only between facts (`pack_lines`).
     pub lines: Vec<String>,
     pub tone: Tone,
+}
+
+/// The card as one log line: the headline, then each line, after " | ".
+/// Device names come from the device's descriptors, so control characters
+/// are escaped: a name can't start a fake log line.
+impl fmt::Display for Card {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.headline.escape_debug())?;
+        for line in &self.lines {
+            write!(f, " | {}", line.escape_debug())?;
+        }
+        Ok(())
+    }
 }
 
 /// The colour of the card's marker.
@@ -85,7 +100,9 @@ struct SlowDrive {
     link: SlowLink,
 }
 
-/// This machine charges from the port's device.
+/// This machine charges from the port's device. `charger_max_mw` is the
+/// charger's best offer when it is above the contract.
+#[derive(Clone, Copy)]
 struct Charging {
     mw: u32,
     charger_max_mw: Option<u32>,
@@ -329,12 +346,8 @@ impl Charging {
 
 /// The port's power, reduced to what the card shows.
 enum PowerState {
-    /// A USB-PD contract that charges this machine. `charger_max_mw` is the
-    /// charger's best offer when it is above the contract.
-    PdCharging {
-        mw: u32,
-        charger_max_mw: Option<u32>,
-    },
+    /// A USB-PD contract that charges this machine.
+    PdCharging(Charging),
     /// A USB-PD contract in which this machine powers the device.
     PdPowering {
         mw: u32,
@@ -365,7 +378,7 @@ impl PowerState {
                 let mw = contract.contract().power_mw();
                 let source_pdos = contract.source_pdos();
                 match role {
-                    PowerRole::Sink => PowerState::PdCharging {
+                    PowerRole::Sink => PowerState::PdCharging(Charging {
                         mw,
                         charger_max_mw: source_pdos
                             .as_slice()
@@ -373,7 +386,7 @@ impl PowerState {
                             .filter_map(Pdo::fixed_power_mw)
                             .max()
                             .filter(|max| *max > mw),
-                    },
+                    }),
                     PowerRole::Source => PowerState::PdPowering { mw },
                 }
             }
@@ -399,7 +412,7 @@ impl PowerState {
     fn render(self) -> Card {
         let five_volts = |mw: Option<u32>| mw.map_or_else(|| "5 V".into(), watts);
         let (headline, line, tone) = match self {
-            PowerState::PdCharging { mw, charger_max_mw } => (
+            PowerState::PdCharging(Charging { mw, charger_max_mw }) => (
                 watts(mw),
                 Some(format!("USB-PD charger{}", up_to("", &charger_max_mw))),
                 Tone::Good,
@@ -440,7 +453,7 @@ impl PowerState {
     /// charges and the power is known.
     fn charging(&self) -> Option<Charging> {
         match *self {
-            PowerState::PdCharging { mw, charger_max_mw } => Some(Charging { mw, charger_max_mw }),
+            PowerState::PdCharging(charging) => Some(charging),
             PowerState::SlowCharging { mw: Some(mw) } => Some(Charging {
                 mw,
                 charger_max_mw: None,
@@ -666,6 +679,19 @@ mod tests {
         let drive = device(name, storage(USB3), 480);
         let c = Card::new(&[&drive], PowerReport::Missing, Phase::Settled);
         assert_eq!(c.lines, [name, "USB 3 drive on a USB 2.0 link"]);
+    }
+
+    #[test]
+    fn a_card_logs_as_one_line_with_control_characters_escaped() {
+        let card = Card {
+            headline: "480 Mb/s".into(),
+            lines: vec!["Stick\nport1: 90 W".into(), "Charging at 90 W".into()],
+            tone: Tone::Warning,
+        };
+        assert_eq!(
+            card.to_string(),
+            "480 Mb/s | Stick\\nport1: 90 W | Charging at 90 W"
+        );
     }
 
     #[test]

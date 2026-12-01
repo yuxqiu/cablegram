@@ -11,9 +11,9 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use cablegram::input::Source;
-use cablegram::model::backdrop::{self, Backdrop};
+use cablegram::model::backdrop::{self, Backdrop, FillOpacity};
 use cablegram::model::observation::PortName;
-use cablegram::model::placement::{self, Side, SideError, Sides};
+use cablegram::model::placement::{self, Monitors, Side, SideError, Sides};
 use cablegram::model::tracker::{Effect, Tracker};
 use clap::Parser;
 use gtk4::{self as gtk, gio, glib, prelude::*};
@@ -40,6 +40,13 @@ struct Args {
     /// and draws plain cards.
     #[arg(long)]
     blur: bool,
+    /// How opaque a blurred card's fill is, from 0 (clear) to 1 (opaque).
+    #[arg(long, requires = "blur", default_value_t = FillOpacity::DEFAULT)]
+    blur_opacity: FillOpacity,
+    /// Show the cards only on this monitor, by connector name (e.g. eDP-1;
+    /// repeat for more). Without it, every monitor shows them.
+    #[arg(long = "monitor", value_name = "CONNECTOR")]
+    monitors: Vec<String>,
 }
 
 fn parse_side(arg: &str) -> Result<(PortName, Side), String> {
@@ -134,11 +141,16 @@ fn run(args: Args) -> Result<(), Failure> {
         // The port may still appear, once the Type-C driver has loaded.
         SideError::NoSuchPort(_) => Failure::Stopped(e.to_string()),
     })?;
+    let blur = args.blur.then_some(args.blur_opacity);
+    let monitors = match args.monitors.is_empty() {
+        true => Monitors::All,
+        false => Monitors::Named(args.monitors.into_iter().collect()),
+    };
     let app = Rc::new(RefCell::new(App {
         source,
         tracker: Tracker::new(initial, read_at),
         sides,
-        overlay: view::Overlay::new(backdrop(args.blur)),
+        overlay: view::Overlay::new(backdrop(blur), monitors),
         refresh_pending: false,
         main_loop: glib::MainLoop::new(None, false),
         fatal: None,
@@ -155,6 +167,11 @@ fn run(args: Args) -> Result<(), Failure> {
     let on_report = app.clone();
     monitor.connect_changed(move |_, _, _, _| schedule_refresh(&on_report));
 
+    // Monitors plugged in or out, or learning their names, change where the
+    // cards show.
+    let on_monitors = app.clone();
+    view::watch_monitors(move || on_monitors.borrow_mut().overlay.sync_monitors());
+
     eprintln!("cablegram: ready");
     let main_loop = app.borrow().main_loop.clone();
     main_loop.run();
@@ -164,12 +181,12 @@ fn run(args: Args) -> Result<(), Failure> {
     }
 }
 
-/// The cards' backdrop: blurred if asked for and every part of the chain can
-/// do it, otherwise plain, with the reason logged.
-fn backdrop(blur: bool) -> Backdrop {
-    if !blur {
+/// The cards' backdrop: blurred with the `blur` fill if asked for and every
+/// part of the chain can do it, otherwise plain, with the reason logged.
+fn backdrop(blur: Option<FillOpacity>) -> Backdrop {
+    let Some(fill) = blur else {
         return Backdrop::Plain;
-    }
+    };
     let gtk_version = (gtk::major_version(), gtk::minor_version());
     let gdk_wayland_disable = std::env::var("GDK_WAYLAND_DISABLE").ok();
     let checked = backdrop::check_gtk(gtk_version, gdk_wayland_disable.as_deref())
@@ -179,7 +196,7 @@ fn backdrop(blur: bool) -> Backdrop {
             backdrop::check_compositor(compositor).map_err(|blocker| blocker.to_string())
         });
     match checked {
-        Ok(()) => Backdrop::Blurred,
+        Ok(()) => Backdrop::Blurred { fill },
         Err(reason) => {
             eprintln!("cablegram: drawing the cards without blur: {reason}");
             Backdrop::Plain
@@ -220,15 +237,8 @@ fn step(app: &Rc<RefCell<App>>, decide: fn(&mut App, Instant) -> Vec<Effect>) {
         match effect {
             Effect::Show { port, card } => {
                 // One line per card shown, so the journal says what the user
-                // saw: the headline, then each line under it after " | ".
-                // Device names come from the device's descriptors, so control
-                // characters are escaped: a name can't start a fake log line.
-                let shown = std::iter::once(&card.headline)
-                    .chain(&card.lines)
-                    .map(String::as_str)
-                    .collect::<Vec<_>>()
-                    .join(" | ");
-                eprintln!("{port}: {}", shown.escape_debug());
+                // saw.
+                eprintln!("{port}: {card}");
                 let side = state
                     .sides
                     .side(port)

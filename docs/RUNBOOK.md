@@ -35,6 +35,7 @@ The flake only sees files in the git index, so `git add` new files before runnin
 - a card shown after another on its edge has faded sits at the bottom edge, with no gap
 - `--blur` on sway logs that the compositor can't blur and still shows the card
 - `--blur` in niri (nested in the headless sway, rendering with Mesa's software driver) gives the card's surface a blur region, and without `--blur` there is none; the check reads the libwayland protocol log (`WAYLAND_DEBUG=1`), since a solid background can't show blur
+- every monitor shows the card, including one sway adds while the popup runs, and `--monitor` keeps it to the named one, also when that monitor is added while the popup runs (each output captured with `grim -o`)
 - a port that appears after startup makes it exit with status 1
 
 It builds `target/debug/cablegram` first and exits non-zero on failure. `BIN=…` tests another binary instead (e.g. `$(nix build --print-out-paths .#cablegram)/bin/cablegram`); `WORK=…` keeps logs and screenshots there. CI doesn't run it yet: it hasn't been tried on GitHub's runners, and its screenshots are timed against the popup's animations, which assumes a machine that isn't overloaded.
