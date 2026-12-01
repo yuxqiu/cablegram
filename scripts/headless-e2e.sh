@@ -89,26 +89,39 @@ done
 [[ -n "${WAYLAND_DISPLAY:-}" ]] || fail "sway did not start (see $WORK/sway.log)"
 export WAYLAND_DISPLAY
 
-# Compares a screenshot with idle.png near one screen edge (the bottom 400 px
-# of the left or right third) and prints three numbers: how many pixels
-# changed, and the highest and lowest changed rows (-1 -1 if none). A card's
-# dark fill differs from the background by about 27 luminance levels, so a
-# difference above 8 counts as changed.
-measure() { # shot side [idle shot, default idle]
-  python3 - "$OUT/${3:-idle}.png" "$OUT/$1.png" "$2" <<'EOF'
+# Compares screenshots with an idle one near one screen edge (the bottom
+# 400 px of the left or right third) and prints, for each, five numbers:
+# how many pixels changed, the highest and lowest changed rows, and the
+# leftmost and rightmost changed columns (-1 for each if none). A card's
+# dark fill differs from the background by about 27
+# luminance levels, so a difference above 8 counts as changed. A shot may be
+# the whole output or just that region (grim -g); without shots, prints the
+# region as grim's geometry.
+measure_all() { # idle-path side [shot-path...]
+  python3 - "$@" <<'EOF'
 import sys
 from PIL import Image, ImageChops
-idle, now, side = Image.open(sys.argv[1]).convert("RGB"), Image.open(sys.argv[2]).convert("RGB"), sys.argv[3]
+idle, side = Image.open(sys.argv[1]).convert("RGB"), sys.argv[2]
 w, h = idle.size
 box = (0, h - 400, w // 3, h) if side == "left" else (w - w // 3, h - 400, w, h)
-diff = ImageChops.difference(idle.crop(box), now.crop(box)).convert("L").point(lambda v: 255 if v > 8 else 0)
-bbox = diff.getbbox()
-print(diff.histogram()[255], *((bbox[1], bbox[3]) if bbox else (-1, -1)))
+region = (box[2] - box[0], box[3] - box[1])
+if len(sys.argv) == 3:
+    print(f"{box[0]},{box[1]} {region[0]}x{region[1]}")
+for path in sys.argv[3:]:
+    now = Image.open(path).convert("RGB")
+    if now.size != region:
+        now = now.crop(box)
+    diff = ImageChops.difference(idle.crop(box), now).convert("L").point(lambda v: 255 if v > 8 else 0)
+    bbox = diff.getbbox()
+    print(diff.histogram()[255], *((bbox[1], bbox[3], bbox[0], bbox[2]) if bbox else (-1, -1, -1, -1)))
 EOF
 }
+measure() { measure_all "$OUT/${3:-idle}.png" "$2" "$OUT/$1.png"; } # shot side [idle shot, default idle]
 changed() { measure "$@" | cut -d' ' -f1; }
+top() { measure "$@" | cut -d' ' -f2; }
 bottom() { measure "$@" | cut -d' ' -f3; }
 height() { measure "$@" | awk '{ print $3 - $2 }'; }
+width() { measure "$@" | awk '{ print $5 - $4 }'; }
 expect_card() { # shot side [idle shot]
   local n; n=$(changed "$@")
   (( n > 5000 )) || fail "$1: expected a card on the $2 edge, $n pixels changed"
@@ -126,9 +139,11 @@ expect_none() { # shot side [idle shot]
 #   (crates/cablegram/src/view/mod.rs SLIDE_IN_MS). SETTLE_FRAME adds 50 ms, three frames of the headless
 #   output's 60 Hz, for the last frame to reach the screenshot.
 # - It hides 4 s after it was shown (crates/cablegram/src/model/tracker.rs
-#   VISIBLE_FOR), then fades over 350 ms (view/mod.rs FADE_OUT_MS).
+#   VISIBLE_FOR), then fades over 350 ms (view/mod.rs FADE_OUT_MS); the
+#   port's card follows new data for 8 s after the plug (model/inventory.rs UPDATE_WINDOW). The
+#   gap above a card is 8 px (view/mod.rs CARD_GAP).
 # - A device first read up to 1 s before a plug counts as that plug's
-#   (model/tracker.rs PLUG_LOOKBACK), so plugs meant as separate are that far
+#   (model/inventory.rs PLUG_LOOKBACK), so plugs meant as separate are that far
 #   apart.
 # - Waits for the popup's log poll every 10 ms (well under the 300 ms
 #   slide, so the halfway-in check samples early enough), up to WAIT_LIMIT: a bound
@@ -136,8 +151,10 @@ expect_none() { # shot side [idle shot]
 SLIDE_IN=0.3
 SETTLE_FRAME=0.05
 VISIBLE_FOR=4
+UPDATE_WINDOW=8
 PLUG_LOOKBACK=1
 FADE_OUT=0.35
+CARD_GAP=8
 WAIT_LIMIT=5
 
 now() { date +%s.%N; }
@@ -209,6 +226,25 @@ unplug_stick() {
   rm -r "$SYSFS/class/typec/port0-partner" "$SYSFS/bus/usb/devices/2-1"
   report port0 '{"state":"disconnected"}'
 }
+disk() { # bus_port sectors: a block device under the device's first interface
+  attr "$SYSFS/bus/usb/devices/$1/$1:1.0/host0/target0:0:0/0:0:0:0/block/sda" size "$2"
+}
+plug_hub() { # on port0: two drives, an empty card reader and a keyboard behind it
+  attr "$SYSFS/class/typec/port0-partner" type ""
+  usb_device 2-2 "Travel Hub" 09 09 5000
+  usb_device 2-2.1 "Backup Stick" 00 08 480
+  disk 2-2.1 31277232
+  usb_device 2-2.2 "Pocket SSD" 00 08 5000
+  disk 2-2.2 1953525168
+  usb_device 2-2.3 "SD Reader" 00 08 480
+  disk 2-2.3 0
+  usb_device 2-2.4 "Keyboard" 00 03 12
+  report port0 '{"state":"no_power_delivery","role":"source","mode":"default"}'
+}
+unplug_hub() {
+  rm -r "$SYSFS/class/typec/port0-partner" "$SYSFS"/bus/usb/devices/2-2 "$SYSFS"/bus/usb/devices/2-2.*
+  report port0 '{"state":"disconnected"}'
+}
 
 # 0. port1 takes the firmware's "left"; port0's firmware says "center", so
 #    without an override the popup must refuse to start and say what to set.
@@ -261,7 +297,10 @@ unplug_display
 # 3. A USB 2 stick on port0 (right edge, from the config file). Its window was hidden
 #    before, so this also checks the slide-in plays: a sixth of the way in
 #    (the revealer eases out, so most of the card is already in by half),
-#    only part of the card is drawn.
+#    only part of the card is drawn, and it comes in sideways from the
+#    edge: narrower than the whole card. (Its slot opens at the same time,
+#    so it is shorter too; a card that only rose out of its slot would be
+#    as wide as the whole card.)
 plug_stick
 shot_card stick "port0: 480 Mb/s | Backup Stick · USB 2.0" stick-sliding
 expect_card stick right
@@ -269,7 +308,11 @@ expect_none stick left
 full=$(changed stick right)
 part=$(changed stick-sliding right)
 (( part > 0 && part < full * 9 / 10 )) || fail "stick-sliding: expected a partly drawn card mid-slide, $part px of $full"
-echo "ok: stick slides in ($part of $full px drawn early in the slide)"
+full_w=$(width stick right)
+part_w=$(width stick-sliding right)
+(( part_w < full_w * 9 / 10 )) ||
+  fail "stick-sliding: expected the card to come in sideways, $part_w columns mid-slide of $full_w"
+echo "ok: stick slides in from the edge ($part of $full px drawn early in the slide, ${part_w} of $full_w columns)"
 
 # 4. Unplugging hides it: the card is gone before its own 4 s since it was
 #    shown are up, so it can't have been its timer.
@@ -290,6 +333,7 @@ stop_popup
 #    stick a moment later, as a person would plug them. The cards differ in
 #    width, so the check is on height: two cards stand taller than one.
 #    --side port0=left wins over the config file's right.
+region=$(measure_all "$OUT/idle.png" left)
 start_popup --side port0=left
 wait_for_log "cablegram: ready" >/dev/null
 plug_display
@@ -297,6 +341,24 @@ display_at=$(wait_for_log "port1: 40 Gb/s")
 sleep_until "$(echo "$display_at + $PLUG_LOOKBACK" | bc -l)"
 plug_stick
 shot_card stacked "port0: 480 Mb/s"
+#    Then unplugging the display, whose card is at the bottom, fades its
+#    card and closes its slot: the stick's card above glides down by the
+#    display card's height and the gap. The display is unplugged right after
+#    the shot, well before its own card's 4 s are up, so the glide comes
+#    from the unplug; everything is measured afterwards from the saved
+#    shots. Screenshots taken back to back must catch the stick's card (the
+#    topmost changed row) partway: a jump would show it only at its old
+#    place and its new one. They cover only the region `measure_all`
+#    compares, which keeps each one quick, and run until the stick's card's
+#    own 4 s are up: the refresh, the fade (350 ms) and the slot closing
+#    (300 ms) take a fraction of that.
+unplug_display
+shots=()
+while (( $(echo "$(now) < $LAST_SHOWN_AT + $VISIBLE_FOR" | bc -l) )); do
+  shot="$OUT/reflow-${#shots[@]}.png"
+  grim -g "$region" "$shot"
+  shots+=("$shot")
+done
 expect_card stacked left
 expect_none stacked right
 grep -q "port1: 90 W" "$WORK/popup.log" && fail "stacked: the display's devices moved to the stick's card"
@@ -304,31 +366,121 @@ single=$(height display left)
 both=$(height stacked left)
 (( both > single * 3 / 2 )) || fail "stacked: expected two cards on the left, $both rows tall vs $single for one"
 echo "ok: stacked shows two cards on the left edge ($both rows tall, one card $single)"
+start_top=$(top stacked left)
+end_top=$(( start_top + single + CARD_GAP ))
+rows=$(measure_all "$OUT/idle.png" left "${shots[@]}" | cut -d' ' -f2)
+final=$(tail -1 <<<"$rows")
+(( final >= end_top - 2 && final <= end_top + 2 )) || fail "reflow: the stick's card ended with its top at row $final, expected $end_top (rows: $(tr '\n' ' ' <<<"$rows"))"
+between=$(awk -v lo="$start_top" -v hi="$end_top" '$1 > lo + 2 && $1 < hi - 2' <<<"$rows" | wc -l)
+(( between > 0 )) || fail "reflow: the stick's card never sat between row $start_top and $end_top; it jumped (rows: $(tr '\n' ' ' <<<"$rows"))"
+echo "ok: the stick's card glides down after the display's fades ($between of ${#shots[@]} shots on the way)"
 alive
 stop_popup
 
 # 6. A card shown after another on the same edge has faded sits at the
 #    bottom edge, as a lone card does: the faded card leaves no gap. port0's
-#    card goes above port1's in the column, so a gap would lift it.
-unplug_display
+#    card goes above port1's in the column, so a gap would lift it. The
+#    stick is plugged as soon as the display's card has faded, while its
+#    slot is still closing (300 ms) and the window is still mapped at the
+#    display card's size: the case where a stale window size could show.
 unplug_stick
 start_popup --side port0=left
 wait_for_log "cablegram: ready" >/dev/null
 plug_display
 shot_card display-again "port1: 40 Gb/s"
-sleep_until "$(echo "$LAST_SHOWN_AT + $VISIBLE_FOR + $FADE_OUT + $SETTLE_FRAME" | bc -l)"
+display_at=$LAST_SHOWN_AT
+sleep_until "$(echo "$display_at + $VISIBLE_FOR + $FADE_OUT + $SETTLE_FRAME" | bc -l)"
 plug_stick
 shot_card after-fade "port0: 480 Mb/s"
+(( $(echo "$LAST_SHOWN_AT < $display_at + $VISIBLE_FOR + $FADE_OUT + $SLIDE_IN" | bc -l) )) ||
+  fail "after-fade: the stick's card showed after the display's slot had closed, so this step didn't cover the mapped window"
 lone=$(bottom display left)
 after=$(bottom after-fade left)
 (( after >= lone - 2 && after <= lone + 2 )) || fail "after-fade: card bottom at row $after, a lone card's at $lone"
 echo "ok: a card shown after another faded sits at the bottom edge (row $after, lone card $lone)"
+#    Nor does the wider display card leave its width behind: the stick's
+#    card is as wide as it was alone in step 3.
+narrow=$(width after-fade left)
+(( narrow >= full_w - 2 && narrow <= full_w + 2 )) ||
+  fail "after-fade: the stick's card is $narrow columns wide, alone it was $full_w: the faded card still widens the edge"
+echo "ok: a card shown after a wider one faded keeps its own width ($narrow columns)"
 alive
 stop_popup
 unplug_display
 unplug_stick
 
-# 7. Blur. Sway has no ext-background-effect-v1, so asking for blur there
+# 7. A hub on one port shows its own card, with its own link, and one card
+#    for each drive holding a medium; its empty card reader and its keyboard
+#    get none. Three cards stand taller than the lone stick card of step 3,
+#    on the same edge. A stick plugged into the hub after the port's update
+#    window still gets a card: the USB tree places it, not the plug's
+#    timing. Unplugging the hub takes that card away before its timer.
+start_popup --side port0=right
+wait_for_log "cablegram: ready" >/dev/null
+plug_hub
+shot_card hub "port0 2-2.2: 5 Gb/s | Pocket SSD"
+hub_at=$LAST_SHOWN_AT
+for line in "port0: 5 Gb/s | Travel Hub" "port0 2-2.1: 480 Mb/s | Backup Stick · USB 2.0"; do
+  grep -qF -- "$line" "$WORK/popup.log" || fail "hub: no card \"$line\" (log: $(cat "$WORK/popup.log"))"
+done
+if grep -qE "SD Reader|Keyboard" "$WORK/popup.log"; then
+  fail "hub: a card for the reader or the keyboard: $(grep -E "SD Reader|Keyboard" "$WORK/popup.log")"
+fi
+expect_card hub right
+# Each card has one line, as the stick's has. With one card's height h and
+# the 8 px gap (view/mod.rs CARD_GAP), two cards are 2h + 8 and three are
+# 3h + 16; h is about 62 rows, so 2.5 h lies between them.
+single=$(height stick right)
+group=$(height hub right)
+(( group > single * 5 / 2 )) || fail "hub: expected three cards on the right, $group rows tall vs $single for one"
+echo "ok: a hub shows its card and one per drive ($group rows tall, one card $single), none for its reader or keyboard"
+# The plug was read before its cards were logged, so its window is over by
+# then. Rewriting the report makes the popup read again.
+sleep_until "$(echo "$hub_at + $UPDATE_WINDOW" | bc -l)"
+usb_device 2-2.5 "Travel Stick" 00 08 480
+disk 2-2.5 31277232
+report port0 '{"state":"no_power_delivery","role":"source","mode":"default"}'
+shot_card hub-hotplug "port0 2-2.5: 480 Mb/s | Travel Stick · USB 2.0"
+expect_card hub-hotplug right
+late=$(height hub-hotplug right)
+(( late < single * 3 / 2 )) || fail "hub-hotplug: expected the stick's card alone, $late rows tall vs $single for one"
+echo "ok: a stick plugged into the hub after the update window gets its own card"
+unplug_hub
+unplugged_at=$(now)
+until grim "$OUT/hub-unplugged.png" && (( $(changed hub-unplugged right) == 0 )); do
+  (( $(echo "$(now) < $unplugged_at + $WAIT_LIMIT" | bc -l) )) || fail "hub-unplugged: card still on the right edge"
+  sleep 0.05
+done
+(( $(echo "$(now) < $LAST_SHOWN_AT + $VISIBLE_FOR" | bc -l) )) ||
+  fail "hub-unplugged: the stick's card went only after its 4 s, as if on its timer"
+echo "ok: unplugging the hub removes the stick's card, before its timer"
+alive
+stop_popup
+
+# 8. A hub that was plugged in before the popup started gets no cards, nor
+#    do the drives already in it, but a stick plugged into it later does: the
+#    popup keeps track of what was there at startup. The kernel links the
+#    hub's root-hub port to port0 (its `connector` link), the only evidence
+#    of which port a device present at startup came through.
+plug_hub
+mkdir -p "$SYSFS/bus/usb/devices/2-2/port"
+ln -s "$SYSFS/class/typec/port0" "$SYSFS/bus/usb/devices/2-2/port/connector"
+start_popup --side port0=right
+wait_for_log "cablegram: ready" >/dev/null
+usb_device 2-2.5 "Travel Stick" 00 08 480
+disk 2-2.5 31277232
+report port0 '{"state":"no_power_delivery","role":"source","mode":"default"}'
+shot_card startup-hub "port0 2-2.5: 480 Mb/s | Travel Stick · USB 2.0"
+expect_card startup-hub right
+if grep -E "^port0(:| 2-2\.[1-4]:)" "$WORK/popup.log"; then
+  fail "startup-hub: a card for what was plugged in at startup"
+fi
+echo "ok: a stick plugged into a hub that was there at startup gets a card, and nothing else does"
+unplug_hub
+alive
+stop_popup
+
+# 9. Blur. Sway has no ext-background-effect-v1, so asking for blur there
 #    must say why it can't and still draw the card.
 start_popup --side port0=left --blur
 wait_for_log "drawing the cards without blur: the compositor has no ext_background_effect_manager_v1" >/dev/null
@@ -385,7 +537,7 @@ kill "$NIRI_PID"
 wait "$NIRI_PID" 2>/dev/null || true
 NIRI_PID=
 
-# 8. Monitors. Every monitor shows the cards, including one plugged in while
+# 10. Monitors. Every monitor shows the cards, including one plugged in while
 #    the popup runs (the headless sway adds a second output on request);
 #    --monitor limits them to the named one. Each output is captured on its
 #    own (grim -o) against its own idle shot.
@@ -455,8 +607,8 @@ echo "ok: --monitor $third picks up that monitor when it is plugged in later"
 stop_popup
 unplug_stick
 
-# 9. A port that appears after startup has no side yet: the popup exits with
-#    status 1, so its service restarts it and placement runs again.
+# 11. A port that appears after startup has no side yet: the popup exits with
+#     status 1, so its service restarts it and placement runs again.
 start_popup --side port0=left
 wait_for_log "cablegram: ready" >/dev/null
 attr "$SYSFS/class/typec/port2" data_role "[host]"

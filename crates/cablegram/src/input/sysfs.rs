@@ -8,12 +8,15 @@ use std::path::{Path, PathBuf};
 use usbeehive::{DeviceManager, Sysfs, ThunderboltRouter, UsbDevice};
 
 use crate::model::observation::{
-    Device, DeviceId, DeviceKind, Medium, Port, PortName, Usb4Link, UsbCapability, UsbClass,
-    UsbPosition,
+    Attachment, Device, DeviceId, DeviceKind, Medium, Port, PortName, Usb4Link, UsbCapability,
+    UsbClass,
 };
 
 /// USB class code for mass storage (usb.org "Defined Class Codes", 08h).
 const MASS_STORAGE_CLASS: u8 = 0x08;
+/// USB class code for hubs, set in the device descriptor (usb.org "Defined
+/// Class Codes", 09h; `USB_CLASS_HUB` in include/uapi/linux/usb/ch9.h).
+const HUB_CLASS: u8 = 0x09;
 
 pub struct SysfsReader {
     manager: DeviceManager,
@@ -121,8 +124,19 @@ fn usb_devices(manager: &DeviceManager) -> BTreeMap<DeviceId, Device> {
         if ConnectType::parse(&device.port_connect_type).is_built_in() {
             continue;
         }
-        let linked = linked_port(&device.sysfs_path.join("port/connector"));
-        collect_usb(device, UsbPosition::RootPort, linked.as_ref(), &mut devices);
+        let attachment = Attachment::AtRoot {
+            linked_port: linked_port(&device.sysfs_path.join("port/connector")),
+        };
+        // Everything behind a device is placed through it, so a device that
+        // can't be read is left out with all that is behind it.
+        let Some(found) = usb_device(device, attachment) else {
+            continue;
+        };
+        let root = usb_id(device);
+        for child in &device.children {
+            collect_behind_hub(child, &root, &mut devices);
+        }
+        devices.insert(root, found);
     }
     devices
 }
@@ -167,21 +181,28 @@ fn linked_port(link: &Path) -> Option<PortName> {
     Some(PortName(target.file_name()?.to_string_lossy().into_owned()))
 }
 
-/// Adds `device`, found at `position`, and everything behind it.
-fn collect_usb(
-    device: &UsbDevice,
-    position: UsbPosition,
-    linked_port: Option<&PortName>,
-    out: &mut BTreeMap<DeviceId, Device>,
-) {
-    for child in &device.children {
-        collect_usb(child, UsbPosition::BehindHub, linked_port, out);
+fn usb_id(device: &UsbDevice) -> DeviceId {
+    DeviceId::Usb {
+        bus_port: device.bus_port.clone(),
     }
-    if let Some(found) = usb_device(device, position, linked_port) {
-        let id = DeviceId::Usb {
-            bus_port: device.bus_port.clone(),
-        };
-        out.insert(id, found);
+}
+
+/// Adds `device`, behind a hub on the root-hub port that `root` is on, and
+/// everything behind it.
+fn collect_behind_hub(device: &UsbDevice, root: &DeviceId, out: &mut BTreeMap<DeviceId, Device>) {
+    for child in &device.children {
+        collect_behind_hub(child, root, out);
+    }
+    // The kernel's `removable` is "fixed" when the hub's DeviceRemovable
+    // bits (compound hubs only) or the firmware mark the port as not
+    // user-accessible, else "removable" or "unknown"
+    // (`set_usb_port_removable`, drivers/usb/core/hub.c).
+    let attachment = Attachment::BehindHub {
+        root: root.clone(),
+        built_in: device.removable == "fixed",
+    };
+    if let Some(found) = usb_device(device, attachment) {
+        out.insert(usb_id(device), found);
     }
 }
 
@@ -191,11 +212,7 @@ fn collect_usb(
 /// speed value it has no case for, and "12" for `USB_SPEED_UNKNOWN`
 /// (drivers/usb/core/sysfs.c, `speed_show`), which a configured device
 /// doesn't have.
-fn usb_device(
-    device: &UsbDevice,
-    position: UsbPosition,
-    linked_port: Option<&PortName>,
-) -> Option<Device> {
+fn usb_device(device: &UsbDevice, attachment: Attachment) -> Option<Device> {
     let speed = fs::read_to_string(device.sysfs_path.join("speed")).ok()?;
     let link_kbps = attr::usb_speed_kbps(&speed)?;
     let class = if device
@@ -204,6 +221,8 @@ fn usb_device(
         .any(|i| i.class_code == MASS_STORAGE_CLASS)
     {
         UsbClass::Storage(medium(device))
+    } else if device.device_class == HUB_CLASS {
+        UsbClass::Hub
     } else {
         UsbClass::Other
     };
@@ -219,10 +238,9 @@ fn usb_device(
         kind: DeviceKind::Usb {
             class,
             capability: capability(device),
-            position,
             link_kbps,
         },
-        linked_port: linked_port.cloned(),
+        attachment,
     })
 }
 
@@ -300,7 +318,9 @@ fn usb4_device(router: &ThunderboltRouter, host_port: Option<&Path>) -> Option<D
             lanes,
             lane_kbps,
         }),
-        linked_port: host_port.and_then(|port| linked_port(&port.join("connector"))),
+        attachment: Attachment::AtRoot {
+            linked_port: host_port.and_then(|port| linked_port(&port.join("connector"))),
+        },
     })
 }
 

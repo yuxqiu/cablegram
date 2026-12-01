@@ -2,6 +2,8 @@
 
 cablegram shows a small card at the edge of the screen when you plug something
 into a USB-C port: how fast the link is, and the power the two sides agreed on.
+A dock or monitor gets one card; a drive in it, or a device stuck below its
+speed, gets its own, even when you add it later.
 
 ![A USB4 display at 40 Gb/s charging at 90 W, and a USB stick stuck at 480 Mb/s](docs/cards.png)
 
@@ -92,12 +94,33 @@ watts. `cablegram-powerd` asks the USB-C firmware directly, which needs root.
 It only reads, never changes anything. Without it, cablegram still shows link
 speeds. It needs Linux 6.6 or newer and doesn't work under kernel lockdown.
 
+## Which devices get a card
+
+- Whatever you plug into the port gets one card: its own speed, and the
+  charging power.
+- Behind a hub, dock or monitor, a device gets its own card when:
+  - it's a drive with something in it, including a card you put into a
+    reader later; or
+  - it's a USB 3 device you plugged in that is held to USB 2 by its own
+    socket or cable.
+- Everything else behind it gets no card: keyboards, webcams, audio, network
+  adapters, empty card readers, and the dock's or monitor's built-in parts.
+  When the whole port runs at USB 2 (some monitors switch their hub to USB 2
+  to give the display all four lanes), the port's card shows that once.
+
 ## Limitations
 
 - No cable ratings: Linux rarely gets the cable's chip data.
 - On some laptops, plugging into two ports at the same moment can show a
-  device on the wrong card.
-- Nothing appears for a device plugged into a dock or monitor later.
+  device on the wrong card. If that device is a hub, what you plug into it
+  later is shown for the wrong port too, until you unplug it.
+- What was plugged in when cablegram started gets no cards, but what you
+  plug into it later does, on laptops whose firmware links USB ports to
+  USB-C ports. Without that link (the test laptop has none), a dock or
+  monitor already plugged in at login gets no cards for devices plugged
+  into it later; replug it to get them.
+- The card doesn't say a monitor is a display: the test laptop's USB-C
+  firmware doesn't report DisplayPort mode to Linux.
 - Tested on one laptop so far. Reports from other hardware are welcome.
 
 ## Development

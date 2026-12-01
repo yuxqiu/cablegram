@@ -352,3 +352,145 @@ Replaces "A blurred card's opacity is an option" (`--blur-opacity`, `services.ca
 **Rejected:**
 - *One default for both (0.8 or 0.86).* 0.8 makes every plain card lighter than before; 0.86 makes a blurred card show less blur than the user chose.
 - *Keeping `blur = { enable; }` in Home Manager.* With opacity gone from it, the group holds one boolean. No compatibility shim, per the project's rules.
+## 2026-12-01: Every card is about one device and shows that device's own link
+
+Replaces "The card's headline is the link at the plug", and the "built as facts then wording" part of "Cards show facts the headline doesn't, built as facts then wording" (the facts themselves stay).
+
+**What:**
+- **One rule for which devices get a card** (`card::port_card` and `card::device_cards`, pure, built on `device_at_port` and `gets_card`). It is the same for devices present at the plug and devices plugged in later.
+  - **The device at the port always gets a card:** the USB4 router if the port has one, else the fastest device on a root-hub port. The card shows that device's own link, plus the port's power when this machine charges from it, so the port's power has one place. A USB 3 hub's USB 2 and USB 3 halves are both on root-hub ports; the faster half stands for the hub, and the other is a hub, which gets no card, so the hub shows as one card. With no data device, the port's card is about the power alone, as before.
+  - **Other devices on the port** get a card when they hold a medium (a drive), or are held back to a slower link than they support (a SuperSpeed device below 1 Gb/s), when the hold is their own ("A held-back device gets a card only when the hold is its own", below). Each card shows the device's own link and never the port's power.
+  - **No card:** input devices, audio, cameras, billboard, network adapters on their full link, hubs behind the plug, and empty card readers on their full link. A card reader behind a hub gets one each time a medium goes in, and loses it when the medium comes out. A USB 3 reader held to USB 2 keeps one, empty or not: it is held back.
+- The plug's card no longer names a slow drive behind it, and no longer falls back to the fastest device anywhere on the port. A device behind a hub always comes with its root device (see the next entry), so that fallback had nothing left to cover.
+- Cards are worded straight from the device (`device_card`, and `PowerState::render` for a power-only card); the `CardFacts` step is gone. The journal line of a device's card starts with its port and bus path ("port0 2-3.1: 480 Mb/s | …"), the port's card with the port alone.
+
+**Why:**
+- The user asked for several cards when a hub or dock has several devices behind one port, each card reporting its own device's speed rather than a summary.
+- The user also asked that a monitor's built-in hub, audio, controls, webcam and billboard not become a pile of popups. Examples the user set, now unit tests in `model/card/tests.rs` and `model/tracker.rs`:
+  - a USB-C monitor with a hub that charges: 1 card;
+  - a dock with an SSD: 2 cards;
+  - a stick plugged into the monitor's hub later: 1 card;
+  - a keyboard plugged into the hub: none.
+- `CardFacts` was built and worded on the spot at every call; the user approved removing it.
+
+**Rejected:**
+- *A card for every device behind the hub.* A monitor or dock brings several fixed devices, so every plug would show a stack of cards nobody acts on.
+- *One card per port listing its devices.* That is a summary, not each device's own link.
+- *Saying "display" on a monitor's card from the Type-C partner's DisplayPort alt mode (SVID ff01, `active`).* UCSI registers a partner's alt modes only when the firmware sets `UCSI_CAP_ALT_MODE_DETAILS` (`ucsi_register_altmodes`, drivers/usb/typec/ucsi/ucsi.c, v6.18). The test laptop's firmware reports `features = 0x0000` (docs/hardware-findings.md), so the fact can't be read there.
+
+**Limits:**
+- **A hub that runs at USB 2 only** made every USB 3 part behind it a card. See "A held-back device gets a card only when the hold is its own", below.
+- **A card reader plugged straight into the port** showed nothing for a medium inserted after the 8 s window. See "What is plugged in is tracked from startup, apart from the cards", below.
+
+## 2026-12-01: A device behind a hub belongs where its root device belongs
+
+Refines "A device belongs to the latest plug whose window covers its appearance" and "Use the kernel's port links when present, and skip built-in ports". Those rules now apply only to the devices they can't be avoided for.
+
+**What:**
+- Each device records where it hangs (`observation::Attachment`).
+  - On a root-hub port, or a USB4 router one cable away: it belongs to the Type-C port the kernel links it to, else to the latest plug whose window covers its appearance (plug timing).
+  - Behind a hub, at any depth: it belongs wherever its root device (the device on the root-hub port above it) belongs, whenever it appeared.
+- So a device plugged into a dock or monitor long after the dock itself still finds its port, and gets a card if `gets_card` says so.
+- **Still matched by timing**, when the firmware gives no `connector` link (the test laptop): the devices on root-hub ports, including a dock's hub halves and the USB devices tunnelled through USB4, and USB4 routers.
+
+**Why:**
+- The user asked for cards for devices hot-plugged into a hub that is already plugged in. Plug timing can't place them: the plug's window is long over.
+- The USB tree is exact: a device behind a hub came through the same socket as the hub (docs/usb-topology.md). Evidence: the inventory test `a_device_behind_a_hub_follows_the_hub_not_the_latest_plug`, where timing alone would pick the port plugged later; the fixture tests in `tests/source.rs`; and e2e step 7, where a stick plugged into a hub after its 8 s window gets a card.
+
+**Limits:**
+- A root device that re-enumerates after its plug's window (a dock's hub resetting) is matched by timing again and fails, so nothing behind it gets a card.
+- A root device matched to the wrong port by timing (a USB-A hub plugged in within 8 s of a USB-C plug: USB-A sockets report `hotplug` too) takes everything later plugged into it to that port, for as long as the plug lasts. Before, only devices appearing within the window were affected.
+- A root device that can't be read (no known `speed`) is left out together with everything behind it, since nothing behind it can be placed without it.
+- Ports in use when the popup started got no cards, even for devices plugged into their hub later. See "What is plugged in is tracked from startup, apart from the cards", below.
+
+## 2026-12-01: Each card has its own timer; a port's cards go with the port; the others glide into place
+
+**What:**
+- **Timers.**
+  - The port's card keeps the plug's timing: it follows new data for 8 s after the plug and stays 4 s after its last change.
+  - A device's card appears when the device qualifies and stays 4 s, on its own timer.
+- **Removal.**
+  - A device taken out of the hub, or no longer picked (a medium taken out), loses its card at once.
+  - Unplugging the port hides every card of the port still showing. The tracker keeps the relation (`Tracker::cards`, per port); the screen doesn't.
+- **On screen.**
+  - The cards on an edge are one flat column in `CardId` order: by port, the port's card first, then its devices' cards, with the same 8 px gap everywhere.
+  - Each card sits in a slot whose height includes the gap above it. The slot opens as the card slides in and closes after the card has faded, both over the 300 ms slide-in time. The cards above a removed card glide down by its height instead of jumping.
+  - The column sits in the bottom corner of its window at the screen edge, at its own size, and a card whose slot has closed asks for no width (its revealer goes back to the slide, whose rest state has no width; the fade's crossfade keeps the full width, gtk/gtkrevealer.c `get_child_size_scale`).
+
+**Why:**
+- **Own timers.** Devices arrive independently, a hot-plugged one long after the rest. A shared timer would either bring back faded cards when a device arrives, or cut a new card short.
+- **Removal with the port.** A card for something no longer plugged in is wrong.
+- **Packing into the corner.** Unpacked, a card above a removed one floated where it was until every card on its edge had gone. The new e2e reflow check found this in headless sway: the window kept its height while mapped, so a closed slot left a gap below the remaining card. The previous view behaved the same, since a faded card only became invisible. For the same reason the window kept its width: a narrow card shown after a wide one had gone was stretched to the old width (e2e step 6 found 229 columns against 182 alone). Each half of the fix was shown to be needed: without either, the check fails.
+
+**Evidence:** Tracker unit tests for each timer and both removals; e2e step 5 (screenshots taken back to back catch the card above a removed one partway down; a build whose slot closes at once fails it); e2e step 7.
+
+**Limits:**
+- A card's widget stays in the column, its slot closed, after the card has gone, and the same `CardId` reuses it. The number of widgets grows with the ports and bus paths that have had a card, not with time.
+- A card's slot keeps it unmapped while closed, and a GTK revealer that isn't mapped jumps to its end (`gtk_revealer_start_animation`, gtk/gtkrevealer.c). So the card starts sliding in once its opening slot maps it, a frame after the slot starts opening. e2e step 3 checks that the card comes in sideways.
+
+**Rejected:** *A group widget per port.* It isn't needed once the slots close smoothly, and the relation lives in the model.
+
+## 2026-12-01: What is plugged in is tracked from startup, apart from the cards
+
+Replaces the startup rule of "A device behind a hub belongs where its root device belongs" (ports in use at startup got no cards, ever) and the "card reader plugged straight into the port" limit of "Every card is about one device and shows that device's own link".
+
+**What:**
+- **The model.** `model::inventory::Inventory` keeps, reading by reading, every plugged port (`Plug::AtStartup` or `Plug::At { at, unplugged_at }`), every device with when it was first read, which port each device belongs to (`devices_by_port`), and each port's power (`power`). It includes what was there when cablegram started. `Inventory::update(reading, now) -> Vec<Change>` reports what a reading changed: `Unplugged(port)` and `MediumIn(device)`; the tracker matches a medium to the port the device is on.
+- **The card rule.** `tracker::Tracker` turns the inventory and its changes into cards, with `card::port_card` and `card::device_cards` (pure) deciding what a port shows.
+  - What is there at startup is remembered as already seen: its cards start hidden, so only what changes afterwards shows. That includes a device plugged into a dock that was there at startup and placed through the kernel link (see "A device present at startup is placed only through evidence"), and a medium put into a reader.
+  - A medium going into a device shows the card about it again: the port's card for the device at the port, after its 8 s window too, and the device's own card otherwise (such as a USB 3 reader held to USB 2, which keeps a card when empty), even when the card's text is unchanged.
+- **Placing devices.** A device behind a hub follows its root device, as before. A root device belongs to:
+  - the Type-C port its `connector` link names;
+  - else, if it appeared after startup, the latest plug whose window covers its appearance (plug timing);
+  - else, if it was there at startup, nowhere: see "A device present at startup is placed only through evidence", below.
+
+**Why:** The user asked for a watcher of all devices and events, independent of the cards, so that what was present at startup is tracked and later events on it get cards: a dock plugged in before login, a card going into a reader.
+
+**Still a guess, and why:**
+- **Root devices without a kernel link** (the test laptop's firmware gives none, docs/port-mapping.md) are placed by plug timing when they appear after startup; present at startup, they are not placed (below). Nothing in sysfs ties a USB root port to a Type-C port without the link. The kernel reads only `_UPC`'s "connectable" element and `_PLD`'s user-visible bit, not the connector type, so even a USB-A root port can't be told from a USB-C one (`usb_acpi_get_connect_type`, drivers/usb/core/usb-acpi.c, v6.18).
+- **A root device that re-enumerates later** (a dock's hub resetting) is matched by timing, which fails outside a plug's window.
+
+**Evidence:** Inventory tests (placement at startup, the changes `update` reports, power freshness) and tracker tests: a dock present at startup and linked to its port by the kernel shows a stick plugged into it later and nothing for itself or what it held; unplugging one of two startup ports shows nothing; a reader at the port, plugged later or present at startup, shows the port's card on each medium, within its window after the card faded too; a held-back reader behind a hub shows its own card again on a medium (`a_medium_shows_a_held_back_readers_card_again_after_it_faded`). e2e step 8 checks the startup dock with the real binary. Each of these failed on a build with its rule removed (startup cards not seeded, no re-show on a medium); the review found the in-window case on earlier code.
+
+**Rejected:**
+- *Learning which root port belongs to which Type-C port and storing it per machine.* It was rejected before ("Use the kernel's port links…"), and it adds state that a firmware update can make wrong.
+- *Placing every device present at startup on a plugged port by its USB 3 controller* (on Intel, the Thunderbolt controller's xHCI serves only Type-C ports). It is specific to one vendor's layout [unverified for others].
+
+## 2026-12-01: A held-back device gets a card only when the hold is its own
+
+Refines "Every card is about one device and shows that device's own link": it replaces the held-back rule there, and the "hub that runs at USB 2 only" limit.
+
+**What:** A device on the port, other than the device at the port, gets a card when it holds a medium (unchanged). It also gets one when it is held back to a slower link than it supports (`SlowLink::HeldBack`) **and** both of these hold:
+- **The user plugged it in.** Its hub doesn't mark its port built in: sysfs `removable` isn't "fixed" (`Attachment::BehindHub { built_in }`).
+- **The port reaches SuperSpeed elsewhere.** Some USB device on the port runs at 1 Gb/s or more.
+
+So a built-in part of a dock, or anything behind a port that is USB 2 as a whole, gets no held-back card. The hub or the port holds it back, and the port's card already shows that with its headline (480 Mb/s, and "USB 3 hub on a USB 2.0 link" when the hub's BOS lists SuperSpeed). The rule is `card::gets_card`. Examples, as unit tests:
+- A USB-2-only monitor hub with a built-in USB 3 webcam, audio and controls: 1 card.
+- A dock with its 2.5 GbE adapter on USB 3: no card for the adapter. The same adapter plugged in and held to USB 2: a card. Built in and wired to USB 2: no card.
+- A stick in a monitor's USB 2 hub: a card. An SSD in a USB 3 dock: a card.
+
+**Why:** The user saw that a monitor whose hub runs at USB 2 only (to give DisplayPort all four lanes) made every USB 3 part behind it a card. The bottleneck there is the port, not each device. A held-back card is worth showing when the user can fix it: another socket or another cable.
+
+**Evidence:**
+- **Kernel.** `removable` is "fixed" when the firmware marks the port hard-wired or not used. Otherwise it is "fixed" when a compound hub's `DeviceRemovable` bit says so, and "unknown" for a non-compound hub (`set_usb_port_removable`, drivers/usb/core/hub.c, v6.18).
+- **The test machine's dock** (read-only sysfs, a Microchip USB7206 smart hub behind an Intel USB 3 hub on port1) marks its inner hubs and its Realtek 2.5 GbE adapter `removable=fixed`. The adapter runs at 5 Gb/s, so it isn't held back.
+- **Unverified:** whether monitors' hubs set these bits for their built-in webcams and audio [unverified]. Without them a built-in part reads "unknown" and counts as plugged in. On a USB-2-only port it still gets no card.
+
+**Rejected:**
+- *Deciding by interface class* (video 0e, communications 02/0a, vendor ff, or the bound driver, such as r8152 for Realtek network adapters). A class says what a device is, not whether its link holds the user back. A webcam is fine at USB 2 for many resolutions, and vendor-specific network adapters share class ff with everything else. This would be a second rule next to the held-back one.
+- *`bMaxPower`, `quirks`, `maxchild`, `rx_lanes`/`tx_lanes`.* None says whether a device is built in or held back by its own socket. The lanes describe the link already in `speed`.
+- *A count on the port's card ("2 USB 3 devices at USB 2.0").* The headline already shows the port's speed. It is left as an option if the user wants the count.
+
+## 2026-12-01: A device present at startup is placed only through evidence
+
+Replaces the startup placement in "What is plugged in is tracked from startup, apart from the cards" (elimination: devices present at startup belonged to the one USB-C port in use then, if exactly one was).
+
+**What:** A root device present when cablegram starts belongs to a port only when the kernel's `connector` link names that port, and a device behind a hub only when its root device does. Otherwise it is unplaced, and so is everything behind it, now and later: no cards for them, and none for what is plugged into them afterwards. `Plug::AtStartup` carries nothing more (`model/inventory.rs`, `owner`).
+
+**Why:** The user's rule: "do not guess without any evidence". Elimination was a guess. sysfs can't tell a USB-A root port from a USB-C one (`usb_acpi_get_connect_type` reads neither `_UPC`'s connector type nor anything else that would), so anything in a USB-A socket at startup, even with only a charger on the USB-C port, would have been counted as that port's.
+
+**Evidence:** Inventory tests: without a link, devices present at startup aren't placed, and neither is a stick plugged into them later; with a link they are. Tracker tests: an unlinked dock present at startup shows nothing later; a linked one shows a stick plugged into it later. e2e step 8 gives the fixture's hub a `connector` link and checks the stick's card; with the link removed, the step fails.
+
+**Rejected:** *Elimination at startup* (the replaced rule): a guess without evidence, wrong for USB-A devices, as above.
+
+**Limit:** On machines whose firmware gives no `connector` link, such as the test laptop, a dock or monitor already plugged in when cablegram starts gets no cards for devices plugged into it later. Replugging it gives cards again, through plug timing.

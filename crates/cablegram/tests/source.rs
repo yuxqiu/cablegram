@@ -11,10 +11,10 @@ use tempfile::TempDir;
 use cablegram::input::Source;
 use cablegram::model::card::Tone;
 use cablegram::model::observation::{
-    DeviceId, DeviceKind, Medium, PortName, Usb4Link, Usb4Protocol, UsbCapability, UsbClass,
-    UsbPosition,
+    Attachment, DeviceId, DeviceKind, Medium, PortName, Usb4Link, Usb4Protocol, UsbCapability,
+    UsbClass,
 };
-use cablegram::model::tracker::{Effect, SETTLE, Tracker};
+use cablegram::model::tracker::{CardAbout, Effect, SETTLE, Tracker};
 
 fn usb(bus_port: &str) -> DeviceId {
     DeviceId::Usb {
@@ -234,9 +234,8 @@ fn reads_ports_devices_and_power() {
     assert_eq!(
         device(&usb("2-3")).kind,
         DeviceKind::Usb {
-            class: UsbClass::Other,
+            class: UsbClass::Hub,
             capability: usb3,
-            position: UsbPosition::RootPort,
             link_kbps: 10_000_000
         }
     );
@@ -245,8 +244,18 @@ fn reads_ports_devices_and_power() {
         DeviceKind::Usb {
             class: UsbClass::Other,
             capability: usb3,
-            position: UsbPosition::BehindHub,
             link_kbps: 5_000_000
+        }
+    );
+    // The hub is on a root-hub port; the LAN adapter behind it names it.
+    let at_root = Attachment::AtRoot { linked_port: None };
+    assert_eq!(device(&usb("2-3")).attachment, at_root);
+    assert_eq!(display.attachment, at_root);
+    assert_eq!(
+        device(&usb("2-3.2")).attachment,
+        Attachment::BehindHub {
+            root: usb("2-3"),
+            built_in: false
         }
     );
     assert_eq!(
@@ -254,7 +263,6 @@ fn reads_ports_devices_and_power() {
         DeviceKind::Usb {
             class: UsbClass::Storage(Medium::Empty),
             capability: usb3,
-            position: UsbPosition::RootPort,
             link_kbps: 5_000_000
         }
     );
@@ -314,7 +322,6 @@ fn superspeed_capability_comes_from_the_bos_whatever_the_link() {
         DeviceKind::Usb {
             class: UsbClass::Storage(Medium::Empty),
             capability: UsbCapability::SuperSpeed,
-            position: UsbPosition::RootPort,
             link_kbps: 480_000
         }
     );
@@ -323,7 +330,6 @@ fn superspeed_capability_comes_from_the_bos_whatever_the_link() {
         DeviceKind::Usb {
             class: UsbClass::Other,
             capability: UsbCapability::Usb2,
-            position: UsbPosition::RootPort,
             link_kbps: 480_000
         }
     );
@@ -346,21 +352,48 @@ fn a_drive_holds_a_medium_when_its_disk_has_sectors() {
 }
 
 #[test]
-fn dock_card_names_its_link_not_its_empty_card_reader() {
+fn dock_shows_its_own_card_and_one_for_its_stick_but_none_for_the_rest() {
     let m = Machine::new();
     let mut source = m.source();
     let mut tracker = Tracker::new(source.observe(), Instant::now());
     m.plug("port0");
+    // The dock's hub has a USB 3 half (2-3) and a USB 2 half (3-1).
     m.usb_device("2-3", "Dock", "09", "09", "10000", true);
     m.usb_device("2-3.4", "SD Reader", "00", "08", "480", false);
     m.disk("2-3.4", "0");
+    m.usb_device("3-1", "Dock", "09", "09", "480", false);
+    m.usb_device("3-1.1", "Dock Audio", "00", "01", "12", false);
+    m.usb_device("3-1.2", "Backup Stick", "00", "08", "480", false);
+    m.disk("3-1.2", "31277232");
     let effects = tracker.observe(source.observe(), Instant::now());
-    let [Effect::Show { card, .. }] = effects.as_slice() else {
-        panic!("expected one card, got {effects:?}");
-    };
+    let shown: Vec<_> = effects
+        .iter()
+        .map(|effect| match effect {
+            Effect::Show { id, card } => (
+                id.about.clone(),
+                card.headline.clone(),
+                card.lines.clone(),
+                card.tone,
+            ),
+            Effect::Hide { .. } => panic!("nothing to hide: {effects:?}"),
+        })
+        .collect();
     assert_eq!(
-        (card.headline.as_str(), card.lines.as_slice(), card.tone),
-        ("10 Gb/s", &["Dock".to_string()][..], Tone::Good)
+        shown,
+        [
+            (
+                CardAbout::Port,
+                "10 Gb/s".into(),
+                vec!["Dock".into()],
+                Tone::Good
+            ),
+            (
+                CardAbout::Device(usb("3-1.2")),
+                "480 Mb/s".into(),
+                vec!["Backup Stick · USB 2.0".into()],
+                Tone::Warning
+            ),
+        ]
     );
 }
 
@@ -394,6 +427,33 @@ fn router_without_link_attributes_is_skipped() {
 }
 
 #[test]
+fn a_device_its_hub_marks_fixed_is_built_in() {
+    let m = Machine::new();
+    m.usb_device("2-3", "Dock", "09", "09", "10000", true);
+    m.usb_device("2-3.1", "2.5G LAN", "00", "ff", "5000", true);
+    write(&m.usb().join("2-3.1"), &[("removable", "fixed")]);
+    m.usb_device("2-3.2", "Backup Stick", "00", "08", "480", false);
+    write(&m.usb().join("2-3.2"), &[("removable", "removable")]);
+    let obs = m.source().observe();
+    let built_in = |id| match &obs.devices[&usb(id)].attachment {
+        Attachment::BehindHub { built_in, .. } => *built_in,
+        Attachment::AtRoot { .. } => panic!("{id} is behind the hub"),
+    };
+    assert!(built_in("2-3.1"));
+    assert!(!built_in("2-3.2"));
+}
+
+#[test]
+fn a_hub_that_cant_be_read_is_left_out_with_what_is_behind_it() {
+    let m = Machine::new();
+    // A speed the kernel never prints for a configured device.
+    m.usb_device("2-3", "Dock", "09", "09", "unknown", true);
+    m.usb_device("2-3.1", "Backup Stick", "00", "08", "480", false);
+    let obs = m.source().observe();
+    assert!(obs.devices.is_empty(), "{:?}", obs.devices.keys());
+}
+
+#[test]
 fn unnamed_usb_device_gets_its_ids() {
     let m = Machine::new();
     m.usb_device("3-2", "", "00", "03", "12", false);
@@ -413,22 +473,17 @@ fn plugging_a_usb4_display_shows_its_card() {
     plug_in_usb4_display(&m);
     let effects = tracker.observe(source.observe(), t0);
 
-    let [Effect::Show { port, card }] = effects.as_slice() else {
+    let [Effect::Show { id, card }] = effects.as_slice() else {
         panic!("expected one card, got {effects:?}");
     };
-    assert_eq!(port.0, "port1");
+    assert_eq!((id.port.0.as_str(), &id.about), ("port1", &CardAbout::Port));
     assert_eq!(card.headline, "40 Gb/s");
     assert_eq!(card.lines, ["Display 27 · 2 × 20 Gb/s", "Charging at 90 W"]);
     assert_eq!(card.tone, Tone::Good);
 
     let hide_at = tracker.next_deadline(t0 + SETTLE).unwrap();
     let effects = tracker.tick(hide_at);
-    assert_eq!(
-        effects,
-        vec![Effect::Hide {
-            port: PortName("port1".into())
-        }]
-    );
+    assert_eq!(effects, vec![Effect::Hide { id: id.clone() }]);
 }
 
 #[test]
@@ -459,23 +514,32 @@ fn devices_on_built_in_ports_are_left_out() {
     m.usb_device("3-2", "Pocket SSD", "00", "08", "480", false);
     let obs = m.source().observe();
     assert!(!obs.devices.contains_key(&usb("3-5")));
-    assert_eq!(obs.devices[&usb("3-2")].linked_port, None);
+    assert_eq!(
+        obs.devices[&usb("3-2")].attachment,
+        Attachment::AtRoot { linked_port: None }
+    );
 }
 
 #[test]
-fn connector_link_names_the_port_for_the_whole_tree() {
+fn connector_link_names_the_port_of_the_root_device() {
     let m = Machine::new();
     m.root_port("2-3", "hotplug", Some("port1"));
     m.usb_device("2-3", "Display Hub", "09", "09", "10000", true);
     m.usb_device("2-3.2", "2.5G LAN", "00", "ff", "5000", true);
     let obs = m.source().observe();
-    for id in ["2-3", "2-3.2"] {
-        assert_eq!(
-            obs.devices[&usb(id)].linked_port,
-            Some(PortName("port1".into())),
-            "{id}"
-        );
-    }
+    assert_eq!(
+        obs.devices[&usb("2-3")].attachment,
+        Attachment::AtRoot {
+            linked_port: Some(PortName("port1".into()))
+        }
+    );
+    assert_eq!(
+        obs.devices[&usb("2-3.2")].attachment,
+        Attachment::BehindHub {
+            root: usb("2-3"),
+            built_in: false
+        }
+    );
 }
 
 #[test]
@@ -499,7 +563,12 @@ fn usb4_router_takes_the_host_adapters_connector_and_protocol() {
     );
     let obs = m.source().observe();
     let dock = &obs.devices[&usb4("0-3")];
-    assert_eq!(dock.linked_port, Some(PortName("port0".into())));
+    assert_eq!(
+        dock.attachment,
+        Attachment::AtRoot {
+            linked_port: Some(PortName("port0".into()))
+        }
+    );
     let link = Usb4Link {
         protocol: Some(Usb4Protocol::Usb4),
         lanes: 2,
@@ -525,7 +594,7 @@ fn linked_drive_lands_on_its_port_when_two_plug_at_once() {
 
     let headline = |name: &str| {
         effects.iter().find_map(|e| match e {
-            Effect::Show { port, card } if port.0 == name => Some(card.headline.clone()),
+            Effect::Show { id, card } if id.port.0 == name => Some(card.headline.clone()),
             _ => None,
         })
     };

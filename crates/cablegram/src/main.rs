@@ -205,17 +205,17 @@ fn step(app: &Rc<RefCell<App>>, decide: fn(&mut App, Instant) -> Vec<Effect>) {
     let effects = decide(&mut state, now);
     for effect in &effects {
         match effect {
-            Effect::Show { port, card } => {
+            Effect::Show { id, card } => {
                 // One line per card shown, so the journal says what the user
                 // saw.
-                eprintln!("{port}: {card}");
+                eprintln!("{id}: {card}");
                 let side = state
                     .sides
-                    .side(port)
+                    .side(&id.port)
                     .expect("every port in a reading has a side: schedule_refresh exits otherwise");
-                state.overlay.show(port, side, card);
+                state.overlay.show(id, side, card);
             }
-            Effect::Hide { port } => state.overlay.hide(port),
+            Effect::Hide { id } => state.overlay.hide(id),
         }
     }
 

@@ -35,10 +35,10 @@ No tool uses plug timing or matches the partner's PD identity against the USB `i
 
 ## Options for cablegram, most reliable first
 
-cablegram implements 1, 3 and 5. Rule 2 is already what plug timing does for a lone plug. Rules 4 and 6 are not implemented.
+cablegram implements 1, 3 and 5, and matches only the devices on root-hub ports (and USB4 routers) this way. A device behind a hub belongs wherever the device on the root-hub port above it belongs, whenever it appears: the USB tree says so, which is how a stick plugged into a dock long after the dock still finds its port. Rules 2, 4 and 6 are not implemented; rule 2 can't be checked, since sysfs doesn't say which root ports are Type-C-capable (DECISIONS, "A device present at startup is placed only through evidence").
 
 1. **Use the kernel link when it exists.** A device whose root-hub port has a `connector` link belongs to that Type-C port, and so does everything behind it. A USB4 router belongs to the Type-C port its host adapter's `usb4_portN/connector` link names. (`portN-partner/<bus-port>` comes from the same match and adds nothing.) On firmware whose `_PLD` data matches, this removes the guess.
-2. **Elimination.** When only one Type-C port is plugged in, every new device on a Type-C-capable root port belongs to it. This is exact whenever it applies.
+2. **Elimination.** When only one Type-C port is plugged in, every new device on a Type-C-capable root port belongs to it. This would be exact whenever it applies, but sysfs can't tell a Type-C-capable root port from a USB-A one (`usb_acpi_get_connect_type`, drivers/usb/core/usb-acpi.c), so a device in a USB-A socket can't be excluded.
 3. **Leave out devices that can't be behind a USB-C port.** Skip root ports with `connect_type` "hardwired" or "not used". If the firmware gives a USB port a `connector` link to a different Type-C port, skip that too. This stops a USB-A stick plugged at the same moment from landing on a USB-C card, on machines where the USB-A ports are on a separate controller.
 4. **Remember root ports per Type-C port.** Each time rule 2 applies, record which root port the device came in on (with the machine's DMI identity, since this is per machine). Later plugs, even simultaneous ones, can then be mapped by root port.
 5. **Plug timing**, which cablegram uses now. It's the fallback when nothing above applies.

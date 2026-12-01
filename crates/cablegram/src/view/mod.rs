@@ -1,7 +1,11 @@
 //! The cards on screen: on each chosen monitor, one layer-shell window per
-//! screen edge, holding a column of cards stacked from the bottom. Windows
-//! take no keyboard focus and let clicks through. `blur_probe` asks the
-//! compositor whether it can blur behind them.
+//! screen edge, holding a column of cards stacked from the bottom, in
+//! `CardId` order. Windows take no keyboard focus and let clicks through.
+//! `blur_probe` asks the compositor whether it can blur behind them.
+//!
+//! Each card sits in a slot that opens as the card slides in and closes
+//! after it has faded out, so the cards above glide to their new place
+//! instead of jumping.
 
 pub mod blur_probe;
 
@@ -9,8 +13,8 @@ use std::collections::BTreeMap;
 
 use cablegram::model::backdrop::{Backdrop, FillOpacity};
 use cablegram::model::card::{Card, LINE_CHARS, Tone};
-use cablegram::model::observation::PortName;
 use cablegram::model::placement::{Monitors, Side};
+use cablegram::model::tracker::CardId;
 use gtk4::{self as gtk, prelude::*};
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 
@@ -19,7 +23,8 @@ const EDGE_MARGIN: i32 = 14;
 /// Distance from the bottom of the screen: the ports sit on the base, below
 /// the display (CablePeek's `dy` of 110 for a side port, `Overlay.frame`).
 const BOTTOM_MARGIN: i32 = 110;
-/// Slide-in time, and fade-out time (CablePeek: 0.3 s and 0.35 s).
+/// Slide-in time, and fade-out time (CablePeek: 0.3 s and 0.35 s). A card's
+/// slot opens and closes in the slide-in time too.
 const SLIDE_IN_MS: u32 = 300;
 const FADE_OUT_MS: u32 = 350;
 
@@ -68,14 +73,14 @@ pub struct Overlay {
     monitors: Monitors,
     screens: Vec<Screen>,
     /// The cards on screen, so a monitor that appears shows them too.
-    showing: BTreeMap<PortName, (Side, Card)>,
+    showing: BTreeMap<CardId, (Side, Card)>,
 }
 
 /// The cards on one monitor.
 struct Screen {
     monitor: gtk::gdk::Monitor,
     edges: EdgeWindows,
-    cards: BTreeMap<PortName, CardWidget>,
+    cards: BTreeMap<CardId, CardWidget>,
 }
 
 /// One window per screen edge.
@@ -100,6 +105,10 @@ struct EdgeWindow {
 
 struct CardWidget {
     side: Side,
+    /// The card's place in the column, the gap above it included: open
+    /// while the card shows, closed (no height) once it has faded out.
+    slot: gtk::Revealer,
+    /// Slides the card in from the edge, and fades it out.
     revealer: gtk::Revealer,
     frame: gtk::Box,
     headline: gtk::Label,
@@ -169,19 +178,19 @@ impl Overlay {
         }
     }
 
-    /// Shows `card` for `port` on the `side` edge of every chosen monitor,
-    /// or updates the one shown.
-    pub fn show(&mut self, port: &PortName, side: Side, card: &Card) {
-        self.showing.insert(port.clone(), (side, card.clone()));
+    /// Shows card `id` on the `side` edge of every chosen monitor, or
+    /// updates the one shown.
+    pub fn show(&mut self, id: &CardId, side: Side, card: &Card) {
+        self.showing.insert(id.clone(), (side, card.clone()));
         for screen in &mut self.screens {
-            screen.show(port, side, card);
+            screen.show(id, side, card);
         }
     }
 
-    pub fn hide(&mut self, port: &PortName) {
-        self.showing.remove(port);
+    pub fn hide(&mut self, id: &CardId) {
+        self.showing.remove(id);
         for screen in &self.screens {
-            screen.hide(port);
+            screen.hide(id);
         }
     }
 }
@@ -236,37 +245,86 @@ impl Screen {
         self.edges.right.window.destroy();
     }
 
-    fn show(&mut self, port: &PortName, side: Side, card: &Card) {
+    fn show(&mut self, id: &CardId, side: Side, card: &Card) {
         let edge = self.edges.get(side);
-        if !self.cards.contains_key(port) {
+        if !self.cards.contains_key(id) {
             let widget = CardWidget::new(side);
-            // Keep cards in port order: insert after the nearest earlier port
+            // Keep cards in id order: insert after the nearest earlier card
             // on the same edge.
             let previous = self
                 .cards
-                .range(..port.clone())
+                .range(..id.clone())
                 .rev()
                 .find(|(_, w)| w.side == side)
-                .map(|(_, w)| w.revealer.clone());
+                .map(|(_, w)| w.slot.clone());
             edge.column
-                .insert_child_after(&widget.revealer, previous.as_ref());
-            edge.hide_when_empty(&widget.revealer);
-            self.cards.insert(port.clone(), widget);
+                .insert_child_after(&widget.slot, previous.as_ref());
+            edge.hide_when_empty(&widget.slot);
+            self.cards.insert(id.clone(), widget);
         }
         // Map the window before revealing: a revealer that isn't mapped
         // jumps to its end state instead of animating.
         edge.window.set_visible(true);
-        self.cards[port].update(card);
+        self.cards[id].update(card);
     }
 
-    fn hide(&self, port: &PortName) {
-        if let Some(widget) = self.cards.get(port) {
-            widget
-                .revealer
-                .set_transition_type(gtk::RevealerTransitionType::Crossfade);
-            widget.revealer.set_transition_duration(FADE_OUT_MS);
+    fn hide(&self, id: &CardId) {
+        if let Some(widget) = self.cards.get(id) {
+            // Only a mapped card has something to fade. One that isn't keeps
+            // its slide, which asks for no width at rest however its slot
+            // ends up closed.
+            if widget.revealer.is_mapped() {
+                set_fade_out(&widget.revealer);
+            }
             widget.revealer.set_reveal_child(false);
+            // A card whose slot hasn't mapped it yet has nothing to fade, so
+            // no fade ends to close the slot; without this the map handler
+            // would still show it.
+            close_slot_if_faded(&widget.slot, &widget.revealer);
         }
+    }
+}
+
+/// Makes the card's next reveal a slide in from `side`'s edge. At rest
+/// (hidden) a slide asks for no width, so a closed slot doesn't widen the
+/// column.
+fn set_slide_in(revealer: &gtk::Revealer, side: Side) {
+    revealer.set_transition_type(match side {
+        Side::Left => gtk::RevealerTransitionType::SlideRight,
+        Side::Right => gtk::RevealerTransitionType::SlideLeft,
+    });
+    revealer.set_transition_duration(SLIDE_IN_MS);
+}
+
+/// Makes the card's next hide a fade.
+fn set_fade_out(revealer: &gtk::Revealer) {
+    revealer.set_transition_type(gtk::RevealerTransitionType::Crossfade);
+    revealer.set_transition_duration(FADE_OUT_MS);
+}
+
+/// Starts the card's slide-in if its slot is open and the card is mapped.
+/// A closed slot keeps the card unmapped, and a revealer that isn't mapped
+/// jumps to its end state instead of animating
+/// (`gtk_revealer_start_animation`, gtk/gtkrevealer.c), so this runs both
+/// when the card is shown and when its opening slot maps it.
+fn reveal_if_open(slot: &gtk::Revealer, revealer: &gtk::Revealer) {
+    if slot.reveals_child() && revealer.is_mapped() {
+        revealer.set_reveal_child(true);
+    }
+}
+
+/// Whether a revealer is hidden and done animating. While it animates it
+/// reports the opposite of its target as revealed
+/// (`gtk_revealer_get_child_revealed`, gtk/gtkrevealer.c), so a closing one
+/// still counts as revealed and an opening one already reveals its child.
+fn is_closed(revealer: &gtk::Revealer) -> bool {
+    !revealer.reveals_child() && !revealer.is_child_revealed()
+}
+
+/// Closes the card's slot once the card is hidden and has finished fading.
+fn close_slot_if_faded(slot: &gtk::Revealer, revealer: &gtk::Revealer) {
+    if is_closed(revealer) {
+        slot.set_reveal_child(false);
     }
 }
 
@@ -293,37 +351,45 @@ impl EdgeWindow {
                 surface.set_input_region(Some(&gtk::cairo::Region::create()));
             }
         });
-        let column = gtk::Box::new(gtk::Orientation::Vertical, CARD_GAP);
+        // No spacing: the gap above each card is inside its slot, so it
+        // closes with the slot. Packed into the bottom corner at the screen
+        // edge, at its own size: a mapped window keeps its size when its
+        // content shrinks, so the cards stay at the bottom edge when a slot
+        // below them closes, and aren't stretched to the width of a wider
+        // card that has gone.
+        let column = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .valign(gtk::Align::End)
+            .halign(match side {
+                Side::Left => gtk::Align::Start,
+                Side::Right => gtk::Align::End,
+            })
+            .build();
         window.set_child(Some(&column));
         EdgeWindow { window, column }
     }
 
-    /// Once `revealer`, a card in this window, has faded out: gives up its
-    /// slot, so cards shown later sit at the bottom edge rather than above
-    /// an invisible one (a hidden revealer keeps its size while visible),
-    /// and hides the window if no other card is showing, so no empty
-    /// surface lingers.
-    /// The handler holds the window and column weakly: it lives in the
-    /// revealer, inside them, and a strong reference would keep a closed
-    /// monitor's windows alive.
-    fn hide_when_empty(&self, revealer: &gtk::Revealer) {
+    /// Once `slot`, a card's slot in this window, has closed: hides the
+    /// window if no other slot is open or closing, so no empty surface
+    /// lingers.
+    /// The handler holds the window and column weakly: it lives in the slot,
+    /// inside them, and a strong reference would keep a closed monitor's
+    /// windows alive.
+    fn hide_when_empty(&self, slot: &gtk::Revealer) {
         let window = self.window.downgrade();
         let column = self.column.downgrade();
-        revealer.connect_child_revealed_notify(move |revealer| {
-            if revealer.is_child_revealed() {
+        slot.connect_child_revealed_notify(move |slot| {
+            if !is_closed(slot) {
                 return;
             }
             let (Some(window), Some(column)) = (window.upgrade(), column.upgrade()) else {
                 return;
             };
-            revealer.set_visible(false);
             let mut child = column.first_child();
             while let Some(widget) = child {
-                // A card still fading out has `reveals_child` false but
-                // `is_child_revealed` true until its fade ends.
                 if widget
                     .downcast_ref::<gtk::Revealer>()
-                    .is_some_and(|r| r.reveals_child() || r.is_child_revealed())
+                    .is_some_and(|r| !is_closed(r))
                 {
                     return;
                 }
@@ -351,9 +417,46 @@ impl CardWidget {
         let frame = gtk::Box::new(gtk::Orientation::Horizontal, MARKER_GAP);
         frame.append(&marker);
         frame.append(&text);
-        let revealer = gtk::Revealer::builder().child(&frame).build();
+        let revealer = gtk::Revealer::builder()
+            .child(&frame)
+            .margin_top(CARD_GAP)
+            .build();
+        set_slide_in(&revealer, side);
+        let slot = gtk::Revealer::builder()
+            .child(&revealer)
+            .transition_type(gtk::RevealerTransitionType::SlideUp)
+            .transition_duration(SLIDE_IN_MS)
+            .build();
+        // The handlers in the card hold the slot weakly: they live inside
+        // it. An opening slot maps the card: slide it in. A faded card
+        // closes its slot, so the cards above it glide down.
+        let held = slot.downgrade();
+        revealer.connect_map(move |revealer| {
+            if let Some(slot) = held.upgrade() {
+                reveal_if_open(&slot, revealer);
+            }
+        });
+        let held = slot.downgrade();
+        revealer.connect_child_revealed_notify(move |revealer| {
+            if let Some(slot) = held.upgrade() {
+                close_slot_if_faded(&slot, revealer);
+            }
+        });
+        // A closed slot gives its card back the slide, which at rest asks
+        // for no width: the fade's crossfade would keep asking for the
+        // card's full width and stretch the cards shown on this edge later.
+        // Done once the slot is closed, so the cards above don't change
+        // width while they glide.
+        // The slot holds its own card, so this handler can too.
+        let card = revealer.clone();
+        slot.connect_child_revealed_notify(move |slot| {
+            if is_closed(slot) {
+                set_slide_in(&card, side);
+            }
+        });
         CardWidget {
             side,
+            slot,
             revealer,
             frame,
             headline,
@@ -386,14 +489,12 @@ impl CardWidget {
         };
         self.frame.set_css_classes(&["card", tone]);
         if !self.revealer.reveals_child() {
-            self.revealer.set_transition_type(match self.side {
-                Side::Left => gtk::RevealerTransitionType::SlideRight,
-                Side::Right => gtk::RevealerTransitionType::SlideLeft,
-            });
-            self.revealer.set_transition_duration(SLIDE_IN_MS);
-            // Takes its slot back if it faded out before (`hide_when_empty`).
-            self.revealer.set_visible(true);
-            self.revealer.set_reveal_child(true);
+            set_slide_in(&self.revealer, self.side);
+            // Opens its slot, or reopens a closing or closed one. If the
+            // card is still mapped (it faded, or its slot is closing), it
+            // slides in now; otherwise its map handler starts it.
+            self.slot.set_reveal_child(true);
+            reveal_if_open(&self.slot, &self.revealer);
         }
     }
 }

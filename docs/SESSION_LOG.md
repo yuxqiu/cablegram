@@ -132,3 +132,60 @@
 - User feedback on the config work: `--blur-opacity` became `--opacity` (file `opacity`, Home Manager `services.cablegram.opacity`), the fill of every card, blurred or not; it no longer turns blur on. Unset, the fill is the drawn backdrop's default (0.86 plain, 0.8 blurred), one rule in `Backdrop::fill`. `blur` is a boolean in the file and Home Manager (was `blur.enable`); the "opacity needs blur.enable" assertion is gone.
 - The Home Manager module leaves unset options out of the generated file; checks cover an empty file, sides only, opacity only, and the fixture.
 - No flags to undo what the file turns on (user: fine).
+## 2026-12-01 16:52 UTC
+
+- Question from the user: can several cards show at once? Several ports already each showed a card, stacked on their edge. A hub or dock on one port showed one card. The user chose to rework that case.
+- Cards are per device now (DECISIONS, last three entries):
+  - The device at the port gets the port's card, with its own link and the port's power. Other devices get a card when they hold a medium or are held back (`card::port_cards`, one pure rule). The rule was confirmed by the user, with examples now in tests.
+  - Devices behind a hub are matched through the USB tree (`Attachment`), so devices hot-plugged into a dock get cards.
+  - Each card has its own timer, and unplugging the port hides all of its cards.
+  - The view is a flat column whose slots close smoothly. `CardFacts` is gone.
+- The new e2e reflow check found that a card above a removed one floated in place, as it already did at HEAD. The column is now packed at the bottom.
+- A DisplayPort "display" fact was left out: UCSI firmware without `UCSI_CAP_ALT_MODE_DETAILS` (the test laptop's) exposes no partner alt modes.
+- Mutation checks:
+  - Seven model mutants are caught by the tests.
+  - Six e2e mutants are caught: a slot that closes at once, no topology, device cards only in the update window, a card that rises out of its slot instead of sliding in, and each half of the fix for a stretched card.
+  - One equivalent mutant led to removing a redundant guard.
+- Thermos rounds 3 and 4 on the rework. Round 3 fixed a card reader that didn't show again on a second insert; the tracker now keeps one card map (`port_cards`) instead of two stores; `CardId` got a text form, now in journal lines; e2e measuring has one home; DECISIONS wording fixed.
+- Rounds 5–6 fixed: an unreadable root device dropped with what is behind it (it left its children unplaced); `owner` is one hop and fails loudly otherwise; the sideways slide-in, lost to the closed slot keeping the card unmapped (e2e step 3 now checks the direction); a narrow card stretched to the width of a wide one that had gone (the window keeps its width while mapped, and a crossfaded revealer still asks for width; e2e step 6 checks it); the revealer rules have one home each. Left for the user: the pile of held-back cards behind a hub on USB 2, and a card reader plugged straight into the port.
+- Rounds 7–8 found nothing above low: `is_closed` gives the revealer state one home; a card hidden before it was mapped keeps its slide; e2e step 6 now checks it covered the mapped-window case.
+- fmt, clippy, 124 Cargo tests, e2e (40 checks) and `nix flake check` pass. Nothing committed; the new `crates/cablegram/src/model/card/tests.rs` is marked intent-to-add (`git add -N`) so the flake sees it.
+
+## 2026-12-01 18:58 UTC
+
+- The user asked for a proper watcher of devices and events, independent of the cards, so that startup state is tracked, and for research into which held-back devices deserve a card.
+- New `model/inventory.rs` (`Inventory`, `Plug`, `Change`, `PowerReport`). It keeps plugs, arrivals, placement, media and power, including startup state, and reports `Unplugged` and `MediumIn`. `model/tracker.rs` now holds only the card states: startup cards are seeded as seen, and a medium going into the device at the port shows the port's card again.
+- Unlinked devices present at startup belong to the one port in use then, decided once at startup.
+- Held-back cards now need the device to be plugged in by the user (`removable` not "fixed") and the port to reach SuperSpeed.
+  - Evidence: kernel `set_usb_port_removable` (hub.c) and `usb_acpi_get_connect_type` (usb-acpi.c, which doesn't expose Type-A vs Type-C).
+  - On this machine (read-only sysfs), a Microchip smart-hub dock marks its inner hubs and its 2.5 GbE adapter `fixed`.
+- Rounds 9–12. Fixed:
+  - unplugging one of two startup ports popped cards (elimination is now decided once);
+  - a medium during the window after the port's card had faded showed nothing;
+  - the inventory depended on the card module;
+  - `Change::Plugged` was unused;
+  - the startup port card was rendered but never read;
+  - attribution and power tests now run through the inventory, with shared `model/fixtures.rs`;
+  - a medium going into a held-back reader behind a hub didn't show its card again (a medium now shows the card about any device);
+  - `port_card` and `device_cards` replace a map whose device entries could be `None`; the tracker keeps `PortCards { port, devices }`;
+  - elimination at startup is carried by `Plug::AtStartup { sole }`, not a field synced by hand;
+  - the view sets a revealer's transition type and duration together (`set_slide_in`, `set_fade_out`).
+- Mutants caught:
+  - elimination off;
+  - startup cards not seeded;
+  - no re-show on a medium;
+  - built-in parts given held-back cards;
+  - held-back cards on a USB-2-only port;
+  - sysfs `fixed` ignored;
+  - e2e step 8 with elimination off.
+- Round 12 found nothing above low (docs only). fmt, clippy, 138 Cargo tests, e2e (43 checks) and `nix flake check` pass. Nothing committed; the new `model/inventory.rs`, `model/fixtures.rs` and `model/card/tests.rs` are marked intent-to-add.
+
+## 2026-12-01 20:39 UTC
+
+- User decision: no guessing without evidence. Elimination at startup is removed (`Plug::AtStartup` has no `sole`). A device present at startup is placed only through the kernel's `connector` link, directly or through its root device; otherwise it and everything behind it stay unplaced. DECISIONS: "A device present at startup is placed only through evidence", replacing the startup placement of the previous entry.
+- Tests now assert unplaced or no card without a link, and placement or cards with one. e2e step 8 gives the fixture hub a `connector` link, and fails with the link removed.
+- README limit: without the link, a dock already plugged in at login gets no cards for later devices.
+
+## 2026-12-01 20:47 UTC
+
+- Merged the per-device cards work onto main after the config-file commit (6b4af21). Code merged cleanly; DECISIONS, SESSION_LOG, HANDOFF, RUNBOOK and the e2e script conflicted only where both branches appended, kept both. 151 Cargo tests, e2e 46 checks, `nix flake check` pass.

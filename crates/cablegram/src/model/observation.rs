@@ -18,6 +18,16 @@ pub enum DeviceId {
     Usb4 { route: String },
 }
 
+/// The kernel's name for the device: "3-2.1", "0-1".
+impl std::fmt::Display for DeviceId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            DeviceId::Usb { bus_port } => write!(f, "{bus_port}"),
+            DeviceId::Usb4 { route } => write!(f, "{route}"),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Observation {
     pub ports: BTreeMap<PortName, Port>,
@@ -45,10 +55,23 @@ pub struct Report {
 pub struct Device {
     pub name: String,
     pub kind: DeviceKind,
-    /// The Type-C port the kernel links this device's root port to (the
-    /// `connector` link). `None` when the firmware gives no link, as on the
-    /// test laptop (docs/port-mapping.md).
-    pub linked_port: Option<PortName>,
+    pub attachment: Attachment,
+}
+
+/// Where a device hangs, which decides the Type-C port it belongs to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Attachment {
+    /// At the far end of a cable: on a root-hub port (a stick, a dock's
+    /// hub, or a USB device tunnelled through USB4), or a USB4 router one
+    /// cable away. `linked_port` is the Type-C port the kernel links its
+    /// port to (the `connector` link); `None` when the firmware gives no
+    /// link, as on the test laptop (docs/port-mapping.md).
+    AtRoot { linked_port: Option<PortName> },
+    /// Behind a hub, at any depth: it belongs wherever `root`, the device
+    /// on the root-hub port above it, belongs. `built_in` when the hub
+    /// marks its port non-removable: a part of the dock or monitor, not
+    /// something plugged into it.
+    BehindHub { root: DeviceId, built_in: bool },
 }
 
 impl Device {
@@ -66,7 +89,6 @@ pub enum DeviceKind {
     Usb {
         class: UsbClass,
         capability: UsbCapability,
-        position: UsbPosition,
         /// Negotiated link speed in kb/s (low speed is 1.5 Mb/s).
         link_kbps: u32,
     },
@@ -78,7 +100,10 @@ pub enum DeviceKind {
 pub enum UsbClass {
     /// A device with a mass-storage interface.
     Storage(Medium),
-    /// Any other USB device, hubs included.
+    /// A hub (`bDeviceClass` 09). A USB 3 hub is two of these: its USB 2
+    /// and USB 3 halves enumerate on separate buses.
+    Hub,
+    /// Any other USB device.
     Other,
 }
 
@@ -89,16 +114,6 @@ pub enum Medium {
     Inserted,
     /// No medium, or no block device yet.
     Empty,
-}
-
-/// Where a USB device hangs in the tree.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum UsbPosition {
-    /// On a root-hub port: the device at the far end of the cable, such as
-    /// a stick or a dock's hub. Devices tunnelled through USB4 sit here too.
-    RootPort,
-    /// Behind a hub, such as a dock's card reader.
-    BehindHub,
 }
 
 /// Whether a USB device can run SuperSpeed (USB 3), whatever link it

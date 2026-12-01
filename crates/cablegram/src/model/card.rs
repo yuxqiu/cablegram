@@ -1,18 +1,24 @@
-//! What a port's card says. The rules follow CablePeek (`Hardware.swift`,
+//! What the cards say. The rules follow CablePeek (`Hardware.swift`,
 //! `PortState.speedText` / `detail` / `verdict`), adapted to what Linux
 //! exposes: no cable e-marker, and USB4 links reported separately from the
 //! USB devices tunnelled through them.
 //!
-//! A card is built in two steps: `CardFacts::new` decides what is true for
-//! the port, and `CardFacts::render` words it, in one fixed order.
+//! Each card is about one device and shows that device's own link.
+//! A port shows its own card (`port_card`), about the device at the port
+//! (`device_at_port`) and the port's power, or the power alone with no data
+//! device; and a card for each other device on the port that `gets_card`
+//! picks (`device_cards`).
 
+use std::collections::BTreeMap;
 use std::fmt;
 
 use cablegram_report::PortPower;
 use ucsi::{NonPdMode, Pdo, PowerRole};
 
+use crate::model::inventory::PowerReport;
 use crate::model::observation::{
-    Device, DeviceKind, Medium, Usb4Link, Usb4Protocol, UsbCapability, UsbClass, UsbPosition,
+    Attachment, Device, DeviceId, DeviceKind, Medium, Usb4Link, Usb4Protocol, UsbCapability,
+    UsbClass,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -59,45 +65,100 @@ pub enum Phase {
     Settled,
 }
 
-/// What a card knows about its port's power. The tracker derives it from
-/// the helper's reports, keeping only reports written for the current plug.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum PowerReport<'a> {
-    HelperNotRunning,
-    /// The helper runs but has no report for this plug yet.
-    Missing,
-    Known(&'a PortPower),
-}
-
-impl Card {
-    /// The card for a port: its devices (already attributed to it), what the
-    /// helper reports about its power, and whether it is still settling.
-    pub fn new(devices: &[&Device], power: PowerReport<'_>, phase: Phase) -> Card {
-        CardFacts::new(devices, PowerState::new(power, phase)).render()
+/// The port's card, given `devices`, the devices on the port: the device
+/// at the port (`device_at_port`) with the port's power when this machine
+/// charges from it, or, with no data device, the power alone.
+pub fn port_card(devices: &[(&DeviceId, &Device)], power: PowerReport<'_>, phase: Phase) -> Card {
+    let power = PowerState::new(power, phase);
+    match device_at_port(devices) {
+        Some((_, device)) => device_card(device, power.charging()),
+        None => power.render(),
     }
 }
 
-/// What a card says, before it is worded.
-enum CardFacts {
-    /// A card about the device at the plug, headed by its link speed. It
-    /// names a slow drive behind it, and mentions power only when this
-    /// machine charges from the port.
-    Device {
-        name: String,
-        link_kbps: u32,
-        link: Option<LinkFact>,
-        drive: Option<SlowDrive>,
-        charging: Option<Charging>,
-    },
-    /// A card about power alone: no data device is on the port.
-    Power(PowerState),
+/// The cards of the other devices on the port, by device: one for each
+/// device besides the device at the port that `gets_card` picks. A device
+/// without one, such as a card reader whose medium came out, isn't there.
+pub fn device_cards(devices: &[(&DeviceId, &Device)]) -> BTreeMap<DeviceId, Card> {
+    let at_port = device_at_port(devices).map(|(id, _)| id);
+    let port_superspeed = reaches_superspeed(devices);
+    devices
+        .iter()
+        .filter(|(id, device)| Some(*id) != at_port && gets_card(device, port_superspeed))
+        .map(|(id, device)| ((*id).clone(), device_card(device, None)))
+        .collect()
 }
 
-/// A drive with a medium in it, behind the device at the plug, on a link
-/// below `SLOW_LINK_KBPS`: what the user is about to wait on.
-struct SlowDrive {
-    name: String,
-    link: SlowLink,
+/// The device whose card is the port's: the USB4 router if the port has
+/// one (it carries every tunnelled USB device), else the fastest USB device
+/// on a root-hub port. A USB 3 hub's two halves are both on root-hub ports;
+/// the faster one stands for the hub, and the other is a hub, which
+/// `gets_card` leaves out, so the hub shows as one card. `None` when the
+/// port has no data device.
+pub fn device_at_port<'a>(
+    devices: &[(&'a DeviceId, &'a Device)],
+) -> Option<(&'a DeviceId, &'a Device)> {
+    let fastest = |keep: fn(&Device) -> bool| {
+        devices
+            .iter()
+            .copied()
+            .filter(|(_, d)| keep(d))
+            .max_by_key(|(_, d)| d.link_kbps())
+    };
+    fastest(|d| matches!(d.kind, DeviceKind::Usb4(_))).or_else(|| {
+        fastest(|d| {
+            matches!(d.kind, DeviceKind::Usb { .. })
+                && matches!(d.attachment, Attachment::AtRoot { .. })
+        })
+    })
+}
+
+/// Whether any USB device on the port runs at SuperSpeed or faster
+/// (`SLOW_LINK_KBPS` and up). When none does, the port's link itself is
+/// USB 2, as when a monitor gives all four lanes to DisplayPort, and the
+/// port's card shows that with its headline.
+fn reaches_superspeed(devices: &[(&DeviceId, &Device)]) -> bool {
+    devices.iter().any(|(_, device)| {
+        matches!(device.kind, DeviceKind::Usb { link_kbps, .. } if link_kbps >= SLOW_LINK_KBPS)
+    })
+}
+
+/// Whether a device on the port, other than the device at the port (whose
+/// card is the port's), gets a card of its own. It does when it is
+/// something the user waits on or can fix:
+/// - a drive holding a medium;
+/// - a device held back to a slower link than it supports, when the hold
+///   is its own: plugged in by the user (not marked built in by its hub),
+///   on a port that reaches SuperSpeed elsewhere (`port_superspeed`).
+///   A built-in part of a dock, or anything behind a port that is USB 2
+///   as a whole, is held back by the dock or the port, not by its own
+///   socket or cable.
+///
+/// Everything else a dock or a monitor brings (input devices, audio,
+/// cameras, network, billboard, its hubs, an empty card reader) gets none.
+/// A USB4 router is always the device at its port: only routers one cable
+/// away are read.
+fn gets_card(device: &Device, port_superspeed: bool) -> bool {
+    let built_in = matches!(
+        device.attachment,
+        Attachment::BehindHub { built_in: true, .. }
+    );
+    match device.kind {
+        DeviceKind::Usb {
+            class: UsbClass::Hub,
+            ..
+        }
+        | DeviceKind::Usb4(_) => false,
+        DeviceKind::Usb {
+            class: UsbClass::Storage(Medium::Inserted),
+            ..
+        } => true,
+        DeviceKind::Usb { .. } => {
+            matches!(slow_link(device), Some(SlowLink::HeldBack { .. }))
+                && !built_in
+                && port_superspeed
+        }
+    }
 }
 
 /// This machine charges from the port's device. `charger_max_mw` is the
@@ -152,7 +213,6 @@ fn slow_link(device: &Device) -> Option<SlowLink> {
         class,
         capability,
         link_kbps,
-        ..
     } = device.kind
     else {
         return None;
@@ -164,7 +224,7 @@ fn slow_link(device: &Device) -> Option<SlowLink> {
     match (capability, class) {
         (UsbCapability::SuperSpeed, _) => Some(SlowLink::HeldBack { class, link }),
         (UsbCapability::Usb2, UsbClass::Storage(_)) => Some(SlowLink::Usb2Storage { link }),
-        (UsbCapability::Usb2, UsbClass::Other) => None,
+        (UsbCapability::Usb2, UsbClass::Hub | UsbClass::Other) => None,
     }
 }
 
@@ -180,101 +240,21 @@ fn slow_link_name(kbps: u32) -> &'static str {
     }
 }
 
-impl CardFacts {
-    /// The card answers "what did this plug get me": its headline is the
-    /// link at the plug. That is the USB4 router if the port has one (it
-    /// carries every tunnelled USB device), else the fastest USB device on
-    /// a root-hub port (a stick, or a dock's hub; a USB 3 hub's two halves
-    /// are both there, and the faster one is the link), else the fastest USB
-    /// device at all. A drive behind it is named only when it holds a
-    /// medium and is slow, so an empty card reader in a dock never heads
-    /// the card. With no data device, the card is about power alone.
-    fn new(devices: &[&Device], power: PowerState) -> Self {
-        let fastest = |keep: fn(&Device) -> bool| {
-            devices
-                .iter()
-                .copied()
-                .filter(|d| keep(d))
-                .max_by_key(|d| d.link_kbps())
-        };
-        let at_plug = fastest(|d| matches!(d.kind, DeviceKind::Usb4(_)))
-            .or_else(|| {
-                fastest(|d| {
-                    matches!(
-                        d.kind,
-                        DeviceKind::Usb {
-                            position: UsbPosition::RootPort,
-                            ..
-                        }
-                    )
-                })
-            })
-            .or_else(|| fastest(|_| true));
-        let Some(at_plug) = at_plug else {
-            return CardFacts::Power(power);
-        };
-        let drive = devices
-            .iter()
-            .copied()
-            .filter(|d| !std::ptr::eq(*d, at_plug))
-            .filter(|d| {
-                matches!(
-                    d.kind,
-                    DeviceKind::Usb {
-                        class: UsbClass::Storage(Medium::Inserted),
-                        ..
-                    }
-                )
-            })
-            .filter_map(|d| Some((d, slow_link(d)?)))
-            .min_by_key(|(d, _)| d.link_kbps())
-            .map(|(d, link)| SlowDrive {
-                name: d.name.clone(),
-                link,
-            });
-        CardFacts::Device {
-            name: at_plug.name.clone(),
-            link_kbps: at_plug.link_kbps(),
-            link: link_fact(at_plug),
-            drive,
-            charging: power.charging(),
-        }
-    }
-
-    /// The wording: the headline, then the device and its link, then the
-    /// power, each packed into lines of whole facts.
-    fn render(self) -> Card {
-        match self {
-            CardFacts::Device {
-                name,
-                link_kbps,
-                link,
-                drive,
-                charging,
-            } => {
-                let tone = match (&link, &drive) {
-                    (Some(LinkFact::Slow(_)), _) | (_, Some(_)) => Tone::Warning,
-                    (Some(LinkFact::Usb4(_)) | None, None) => Tone::Good,
-                };
-                let device_parts =
-                    std::iter::once(name).chain(link.iter().flat_map(LinkFact::parts));
-                let drive_parts = drive
-                    .into_iter()
-                    .flat_map(|drive| [drive.name, drive.link.text()]);
-                let power_parts = charging.iter().map(Charging::text);
-                Card {
-                    headline: link_speed(link_kbps),
-                    lines: [
-                        pack_lines(device_parts),
-                        pack_lines(drive_parts),
-                        pack_lines(power_parts),
-                    ]
-                    .concat(),
-                    tone,
-                }
-            }
-            CardFacts::Power(power) => power.render(),
-        }
+/// A card about `device`, headed by its own link speed: its name and link
+/// facts, then `charging` on a line of its own.
+fn device_card(device: &Device, charging: Option<Charging>) -> Card {
+    let link = link_fact(device);
+    let tone = match link {
+        Some(LinkFact::Slow(_)) => Tone::Warning,
+        Some(LinkFact::Usb4(_)) | None => Tone::Good,
+    };
+    let device_parts =
+        std::iter::once(device.name.clone()).chain(link.iter().flat_map(LinkFact::parts));
+    let power_parts = charging.iter().map(Charging::text);
+    Card {
+        headline: link_speed(device.link_kbps()),
+        lines: [pack_lines(device_parts), pack_lines(power_parts)].concat(),
+        tone,
     }
 }
 
@@ -306,6 +286,7 @@ impl SlowLink {
             SlowLink::HeldBack { class, link } => {
                 let noun = match class {
                     UsbClass::Storage(_) => "drive",
+                    UsbClass::Hub => "hub",
                     UsbClass::Other => "device",
                 };
                 format!("USB 3 {noun} on a {link} link")
@@ -501,438 +482,4 @@ fn one_decimal(thousandths: u32, unit: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use ucsi::{PdContract, SourcePdos};
-
-    const USB2: UsbCapability = UsbCapability::Usb2;
-    const USB3: UsbCapability = UsbCapability::SuperSpeed;
-
-    /// A device on a link of `link_mbps`; a USB4 kind must already carry
-    /// lanes that add up to it.
-    fn device(name: &str, kind: DeviceKind, link_mbps: u32) -> Device {
-        let kind = match kind {
-            DeviceKind::Usb {
-                class,
-                capability,
-                position,
-                ..
-            } => DeviceKind::Usb {
-                class,
-                capability,
-                position,
-                link_kbps: link_mbps * 1000,
-            },
-            DeviceKind::Usb4(link) => {
-                assert_eq!(link.lanes * link.lane_kbps, link_mbps * 1000);
-                DeviceKind::Usb4(link)
-            }
-        };
-        Device {
-            name: name.into(),
-            kind,
-            linked_port: None,
-        }
-    }
-
-    /// A drive with a medium, on a root-hub port.
-    fn storage(capability: UsbCapability) -> DeviceKind {
-        usb(UsbClass::Storage(Medium::Inserted), capability)
-    }
-
-    /// Any other USB device, on a root-hub port.
-    fn other(capability: UsbCapability) -> DeviceKind {
-        usb(UsbClass::Other, capability)
-    }
-
-    fn usb(class: UsbClass, capability: UsbCapability) -> DeviceKind {
-        DeviceKind::Usb {
-            class,
-            capability,
-            position: UsbPosition::RootPort,
-            // Set by `device`.
-            link_kbps: 0,
-        }
-    }
-
-    /// `kind`, behind a hub.
-    fn behind_hub(kind: DeviceKind) -> DeviceKind {
-        match kind {
-            DeviceKind::Usb {
-                class,
-                capability,
-                link_kbps,
-                ..
-            } => DeviceKind::Usb {
-                class,
-                capability,
-                position: UsbPosition::BehindHub,
-                link_kbps,
-            },
-            DeviceKind::Usb4(_) => kind,
-        }
-    }
-
-    /// A USB4 link of `lanes` lanes at 20 Gb/s each.
-    fn usb4(protocol: Option<Usb4Protocol>, lanes: u32) -> DeviceKind {
-        DeviceKind::Usb4(Usb4Link {
-            protocol,
-            lanes,
-            lane_kbps: 20_000_000,
-        })
-    }
-
-    /// A contract at `voltage_mv` × `current_ma`, from `source_pdos`.
-    fn contract_from(
-        role: PowerRole,
-        voltage_mv: u32,
-        current_ma: u32,
-        source_pdos: Vec<Pdo>,
-    ) -> PortPower {
-        // The fixed PDO at `voltage_mv`, asked for at `current_ma` (pd.h:
-        // object position at bit 28, operating and maximum current in
-        // 10 mA units at bits 10 and 0).
-        let position = 1 + source_pdos
-            .iter()
-            .position(|pdo| matches!(pdo, Pdo::Fixed { voltage_mv: v, .. } if *v == voltage_mv))
-            .expect("a fixed PDO at the contract's voltage") as u32;
-        let rdo = (position << 28) | ((current_ma / 10) << 10) | (current_ma / 10);
-        let source_pdos = SourcePdos::new(source_pdos).expect("test PDOs in source order");
-        let contract = PdContract::new(rdo, source_pdos).expect("the RDO selects a fixed PDO");
-        PortPower::Contract { role, contract }
-    }
-
-    /// A contract at `voltage_mv` × `current_ma` from a charger that offers
-    /// exactly that above 5 V.
-    fn contract(role: PowerRole, voltage_mv: u32, current_ma: u32) -> PortPower {
-        let pdos = if voltage_mv == 5_000 {
-            vec![fixed(5_000, current_ma)]
-        } else {
-            vec![fixed(5_000, 3_000), fixed(voltage_mv, current_ma)]
-        };
-        contract_from(role, voltage_mv, current_ma, pdos)
-    }
-
-    fn fixed(voltage_mv: u32, max_current_ma: u32) -> Pdo {
-        Pdo::Fixed {
-            voltage_mv,
-            max_current_ma,
-        }
-    }
-
-    fn no_pd(role: PowerRole, mode: NonPdMode) -> PortPower {
-        PortPower::NoPowerDelivery { role, mode }
-    }
-
-    fn text(c: &Card) -> (&str, Vec<&str>) {
-        (
-            c.headline.as_str(),
-            c.lines.iter().map(String::as_str).collect(),
-        )
-    }
-
-    #[test]
-    fn usb4_display_that_charges() {
-        let display = device("Display 27", usb4(Some(Usb4Protocol::Usb4), 2), 40_000);
-        let hub = device("Display Hub", other(USB3), 10_000);
-        let c = Card::new(
-            &[&display, &hub],
-            PowerReport::Known(&contract(PowerRole::Sink, 20_000, 4_500)),
-            Phase::Settled,
-        );
-        assert_eq!(
-            text(&c),
-            (
-                "40 Gb/s",
-                vec!["Display 27 · USB4 · 2 × 20 Gb/s", "Charging at 90 W"]
-            )
-        );
-        assert_eq!(c.tone, Tone::Good);
-    }
-
-    #[test]
-    fn thunderbolt_link_is_named_and_unknown_protocol_shows_lanes_only() {
-        let tbt = device("Dock", usb4(Some(Usb4Protocol::Thunderbolt), 2), 40_000);
-        let c = Card::new(&[&tbt], PowerReport::Missing, Phase::Settled);
-        assert_eq!(c.lines, ["Dock · Thunderbolt · 2 × 20 Gb/s"]);
-        let unknown = device("Dock", usb4(None, 1), 20_000);
-        let c = Card::new(&[&unknown], PowerReport::Missing, Phase::Settled);
-        assert_eq!(c.lines, ["Dock · 1 × 20 Gb/s"]);
-    }
-
-    #[test]
-    fn long_lines_break_between_facts() {
-        let dock = device(
-            "Thunderbolt 4 Workstation Dock",
-            usb4(Some(Usb4Protocol::Thunderbolt), 2),
-            40_000,
-        );
-        let c = Card::new(&[&dock], PowerReport::Missing, Phase::Settled);
-        assert_eq!(
-            c.lines,
-            [
-                "Thunderbolt 4 Workstation Dock · Thunderbolt",
-                "2 × 20 Gb/s"
-            ]
-        );
-        let name = "An Unusually Long Device Name Over Forty-Four Characters";
-        let drive = device(name, storage(USB3), 480);
-        let c = Card::new(&[&drive], PowerReport::Missing, Phase::Settled);
-        assert_eq!(c.lines, [name, "USB 3 drive on a USB 2.0 link"]);
-    }
-
-    #[test]
-    fn a_card_logs_as_one_line_with_control_characters_escaped() {
-        let card = Card {
-            headline: "480 Mb/s".into(),
-            lines: vec!["Stick\nport1: 90 W".into(), "Charging at 90 W".into()],
-            tone: Tone::Warning,
-        };
-        assert_eq!(
-            card.to_string(),
-            "480 Mb/s | Stick\\nport1: 90 W | Charging at 90 W"
-        );
-    }
-
-    #[test]
-    fn numbers_round_to_a_tenth_and_drop_a_zero_tenth() {
-        assert_eq!(watts(90_000), "90 W");
-        assert_eq!(watts(7_500), "7.5 W");
-        assert_eq!(watts(19_980), "20 W");
-        assert_eq!(watts(15_030), "15 W");
-        assert_eq!(watts(27_960), "28 W");
-        assert_eq!(link_speed(1_500), "1.5 Mb/s");
-    }
-
-    #[test]
-    fn fast_drive_shows_its_name() {
-        let drive = device("Pocket SSD", storage(USB3), 10_000);
-        let c = Card::new(&[&drive], PowerReport::Missing, Phase::Settled);
-        assert_eq!(text(&c), ("10 Gb/s", vec!["Pocket SSD"]));
-        assert_eq!(c.tone, Tone::Good);
-    }
-
-    #[test]
-    fn slow_usb2_drive_names_its_usb_version() {
-        let drive = device("Backup Stick", storage(USB2), 480);
-        let c = Card::new(&[&drive], PowerReport::Missing, Phase::Settled);
-        assert_eq!(text(&c), ("480 Mb/s", vec!["Backup Stick · USB 2.0"]));
-        assert_eq!(c.tone, Tone::Warning);
-    }
-
-    #[test]
-    fn full_speed_drive_is_usb_1_1() {
-        let drive = device("Old Stick", storage(USB2), 12);
-        let c = Card::new(&[&drive], PowerReport::Missing, Phase::Settled);
-        assert_eq!(text(&c), ("12 Mb/s", vec!["Old Stick · USB 1.1"]));
-    }
-
-    #[test]
-    fn usb3_drive_on_a_usb2_link_is_held_back() {
-        let drive = device("Pocket SSD", storage(USB3), 480);
-        let c = Card::new(&[&drive], PowerReport::Missing, Phase::Settled);
-        assert_eq!(
-            text(&c),
-            (
-                "480 Mb/s",
-                vec!["Pocket SSD · USB 3 drive on a USB 2.0 link"]
-            )
-        );
-        assert_eq!(c.tone, Tone::Warning);
-    }
-
-    #[test]
-    fn usb3_device_on_a_usb2_link_is_held_back_but_a_slow_usb2_one_is_fine() {
-        let lan = device("2.5G LAN", other(USB3), 480);
-        let c = Card::new(&[&lan], PowerReport::Missing, Phase::Settled);
-        assert_eq!(
-            text(&c),
-            (
-                "480 Mb/s",
-                vec!["2.5G LAN · USB 3 device on a USB 2.0 link"]
-            )
-        );
-        assert_eq!(c.tone, Tone::Warning);
-        let mouse = device("Mouse", other(USB2), 12);
-        let c = Card::new(&[&mouse], PowerReport::Missing, Phase::Settled);
-        assert_eq!((text(&c), c.tone), (("12 Mb/s", vec!["Mouse"]), Tone::Good));
-    }
-
-    #[test]
-    fn the_link_at_the_plug_heads_the_card_and_a_slow_drive_behind_it_is_named() {
-        let hub = device("Dock", other(USB3), 10_000);
-        let drive = device("Backup Stick", behind_hub(storage(USB2)), 480);
-        let c = Card::new(&[&hub, &drive], PowerReport::Missing, Phase::Settled);
-        assert_eq!(
-            text(&c),
-            ("10 Gb/s", vec!["Dock", "Backup Stick · USB 2.0"])
-        );
-        assert_eq!(c.tone, Tone::Warning);
-    }
-
-    #[test]
-    fn an_empty_card_reader_in_a_dock_is_not_shown() {
-        let hub = device("Dock", other(USB3), 10_000);
-        let reader = device(
-            "SD Reader",
-            behind_hub(usb(UsbClass::Storage(Medium::Empty), USB2)),
-            480,
-        );
-        let c = Card::new(&[&hub, &reader], PowerReport::Missing, Phase::Settled);
-        assert_eq!((text(&c), c.tone), (("10 Gb/s", vec!["Dock"]), Tone::Good));
-    }
-
-    #[test]
-    fn a_fast_drive_behind_the_plug_is_not_named() {
-        let hub = device("Dock", other(USB3), 10_000);
-        let ssd = device("Pocket SSD", behind_hub(storage(USB3)), 5_000);
-        let c = Card::new(&[&hub, &ssd], PowerReport::Missing, Phase::Settled);
-        assert_eq!(text(&c), ("10 Gb/s", vec!["Dock"]));
-    }
-
-    #[test]
-    fn the_slowest_drive_with_a_medium_is_named() {
-        let hub = device("Dock", other(USB3), 10_000);
-        let a = device("Stick", behind_hub(storage(USB2)), 480);
-        let b = device("Old Stick", behind_hub(storage(USB2)), 12);
-        let c = Card::new(&[&hub, &a, &b], PowerReport::Missing, Phase::Settled);
-        assert_eq!(text(&c), ("10 Gb/s", vec!["Dock", "Old Stick · USB 1.1"]));
-    }
-
-    #[test]
-    fn usb4_link_beats_the_usb_devices_tunnelled_through_it() {
-        let display = device("Display 27", usb4(Some(Usb4Protocol::Usb4), 2), 40_000);
-        let hub = device("Display Hub", other(USB3), 10_000);
-        assert_eq!(
-            Card::new(&[&hub, &display], PowerReport::Missing, Phase::Settled).headline,
-            "40 Gb/s"
-        );
-    }
-
-    #[test]
-    fn fastest_other_device_is_the_headline() {
-        let mouse = device("Mouse", other(USB2), 12);
-        let lan = device("2.5G LAN", other(USB3), 5_000);
-        let c = Card::new(&[&mouse, &lan], PowerReport::Missing, Phase::Settled);
-        assert_eq!(text(&c), ("5 Gb/s", vec!["2.5G LAN"]));
-    }
-
-    #[test]
-    fn low_speed_device_shows_its_fraction() {
-        let keyboard = Device {
-            name: "Keyboard".into(),
-            kind: DeviceKind::Usb {
-                class: UsbClass::Other,
-                capability: USB2,
-                position: UsbPosition::RootPort,
-                link_kbps: 1_500,
-            },
-            linked_port: None,
-        };
-        assert_eq!(
-            Card::new(&[&keyboard], PowerReport::Missing, Phase::Settled).headline,
-            "1.5 Mb/s"
-        );
-    }
-
-    #[test]
-    fn charger_that_offers_more_than_the_contract_says_so() {
-        let pdos = vec![fixed(5_000, 3_000), fixed(20_000, 5_000)];
-        let report = contract_from(PowerRole::Sink, 20_000, 3_000, pdos);
-        let c = Card::new(&[], PowerReport::Known(&report), Phase::Settled);
-        assert_eq!(text(&c), ("60 W", vec!["USB-PD charger, up to 100 W"]));
-        let dock = device("Dock", other(USB3), 10_000);
-        let c = Card::new(&[&dock], PowerReport::Known(&report), Phase::Settled);
-        assert_eq!(
-            text(&c),
-            (
-                "10 Gb/s",
-                vec!["Dock", "Charging at 60 W, charger up to 100 W"]
-            )
-        );
-    }
-
-    #[test]
-    fn charger_at_its_best_offer_shows_no_headroom() {
-        let pdos = vec![fixed(5_000, 3_000), fixed(20_000, 4_500)];
-        let report = contract_from(PowerRole::Sink, 20_000, 4_500, pdos);
-        let c = Card::new(&[], PowerReport::Known(&report), Phase::Settled);
-        assert_eq!(text(&c), ("90 W", vec!["USB-PD charger"]));
-    }
-
-    #[test]
-    fn pd_contract_is_believed_while_detecting() {
-        let c = Card::new(
-            &[],
-            PowerReport::Known(&contract(PowerRole::Sink, 20_000, 3_250)),
-            Phase::Detecting,
-        );
-        assert_eq!(text(&c), ("65 W", vec!["USB-PD charger"]));
-    }
-
-    #[test]
-    fn powering_a_phone_over_pd_shows_no_headroom_of_our_own() {
-        let pdos = vec![fixed(5_000, 3_000), fixed(20_000, 3_250)];
-        let report = contract_from(PowerRole::Source, 5_000, 1_500, pdos);
-        let c = Card::new(&[], PowerReport::Known(&report), Phase::Settled);
-        assert_eq!(text(&c), ("7.5 W", vec!["Powering the device"]));
-    }
-
-    #[test]
-    fn five_volt_level_waits_until_settled() {
-        let report = no_pd(PowerRole::Sink, NonPdMode::TypeC3_0A);
-        assert_eq!(
-            Card::new(&[], PowerReport::Known(&report), Phase::Detecting).headline,
-            "Detecting …"
-        );
-        let settled = Card::new(&[], PowerReport::Known(&report), Phase::Settled);
-        assert_eq!(text(&settled), ("15 W", vec!["Slow charger, no USB-PD"]));
-        assert_eq!(settled.tone, Tone::Warning);
-    }
-
-    #[test]
-    fn default_usb_power_has_no_wattage() {
-        let c = Card::new(
-            &[],
-            PowerReport::Known(&no_pd(PowerRole::Sink, NonPdMode::Default)),
-            Phase::Settled,
-        );
-        assert_eq!(c.headline, "5 V");
-    }
-
-    #[test]
-    fn nothing_known_says_detecting_then_no_data() {
-        let detecting = Card::new(&[], PowerReport::Missing, Phase::Detecting);
-        assert_eq!(text(&detecting), ("Detecting …", vec![]));
-        let settled = Card::new(&[], PowerReport::Missing, Phase::Settled);
-        assert_eq!(text(&settled), ("No data", vec!["No data device detected"]));
-    }
-
-    #[test]
-    fn missing_helper_is_named_once_settled() {
-        assert_eq!(
-            Card::new(&[], PowerReport::HelperNotRunning, Phase::Detecting).headline,
-            "Detecting …"
-        );
-        let c = Card::new(&[], PowerReport::HelperNotRunning, Phase::Settled);
-        assert_eq!(
-            text(&c),
-            ("No data", vec!["Power data needs cablegram-powerd"])
-        );
-    }
-
-    #[test]
-    fn disconnected_or_failed_report_shows_no_data() {
-        for power in [
-            PortPower::Disconnected,
-            PortPower::Error {
-                message: "x".into(),
-            },
-        ] {
-            assert_eq!(
-                Card::new(&[], PowerReport::Known(&power), Phase::Settled).headline,
-                "No data"
-            );
-        }
-    }
-}
+mod tests;

@@ -70,7 +70,7 @@ Behind one USB-C socket there are usually:
 - its USB 3 peer, such as `usb4-port1`
 - possibly a USB4/Thunderbolt port. Thunderbolt routers use their own names, `<domain>-<route in hex>`: the host router is `0-0`, and a dock one cable away might be `0-1` (`drivers/thunderbolt/switch.c`, `"%u-%llx"`).
 
-The only link the kernel gives between the two worlds is a `connector` symlink on a USB port (or a USB4 port), pointing at the Type-C port (`port.c`, `"connector"`). The kernel creates it only when the firmware's ACPI data matches. Without it, nothing says which socket a USB device came through, which is why cablegram falls back to plug timing (docs/port-mapping.md).
+The only link the kernel gives between the two worlds is a `connector` symlink on a USB port (or a USB4 port), pointing at the Type-C port (`port.c`, `"connector"`). The kernel creates it only when the firmware's ACPI data matches. Without it, nothing says which socket a device on a root-hub port came through, which is why cablegram falls back to plug timing for those (docs/port-mapping.md). A device behind a hub needs no guess of its own: it came through the same socket as the device on the root-hub port above it, such as `3-2` for `3-2.1`.
 
 ## Sources
 
