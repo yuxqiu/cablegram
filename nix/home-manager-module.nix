@@ -8,22 +8,16 @@
 }:
 let
   cfg = config.services.cablegram;
-  sideArgs = lib.concatLists (
-    lib.mapAttrsToList (port: side: [
-      "--side"
-      "${port}=${side}"
-    ]) cfg.sides
-  );
-  monitorArgs = lib.concatMap (monitor: [
-    "--monitor"
-    monitor
-  ]) cfg.monitors;
-  blurArgs = lib.optionals cfg.blur.enable (
-    [ "--blur" ]
-    ++ lib.optionals (cfg.blur.opacity != null) [
-      "--blur-opacity"
-      (toString cfg.blur.opacity)
-    ]
+  # Under xdg.configHome: where cablegram looks by default (CONFIG_FILE in
+  # crates/cablegram/src/settings.rs).
+  configPath = "cablegram/config.toml";
+  # cablegram's config file (crates/cablegram/src/settings.rs), holding only
+  # the options that are set: cablegram's own defaults cover the rest.
+  configFile = (pkgs.formats.toml { }).generate "cablegram-config.toml" (
+    lib.optionalAttrs (cfg.sides != { }) { inherit (cfg) sides; }
+    // lib.optionalAttrs (cfg.monitors != [ ]) { inherit (cfg) monitors; }
+    // lib.optionalAttrs cfg.blur { blur = true; }
+    // lib.optionalAttrs (cfg.opacity != null) { inherit (cfg) opacity; }
   );
 in
 {
@@ -63,38 +57,40 @@ in
         is plugged in later.
       '';
     };
-    blur = {
-      enable = lib.mkEnableOption ''
-        blur behind the cards. Needs GTK 4.24 and a compositor with the
-        ext-background-effect-v1 protocol (niri 26.04, Hyprland 0.56, KDE
-        Plasma 6.7 or newer; not Sway). Where the cards can't be blurred,
-        cablegram logs why and draws them plain'';
-      opacity = lib.mkOption {
-        type = lib.types.nullOr (lib.types.numbers.between 0 1);
-        default = null;
-        example = 0.65;
-        description = "How opaque a blurred card's fill is, from 0 (clear) to 1 (opaque). Unset: cablegram's default, 0.8.";
-      };
+    blur = lib.mkEnableOption ''
+      blur behind the cards. Needs GTK 4.24 and a compositor with the
+      ext-background-effect-v1 protocol (niri 26.04, Hyprland 0.56, KDE
+      Plasma 6.7 or newer; not Sway). Where the cards can't be blurred,
+      cablegram logs why and draws them plain'';
+    opacity = lib.mkOption {
+      type = lib.types.nullOr (lib.types.numbers.between 0 1);
+      default = null;
+      example = 0.65;
+      description = "How opaque the cards' fill is, from 0 (clear) to 1 (opaque), with or without blur. Unset: cablegram's default, 0.86, or 0.8 over a blur.";
     };
   };
 
   config = lib.mkIf cfg.enable {
-    assertions = [
-      {
-        assertion = cfg.blur.opacity == null || cfg.blur.enable;
-        message = "services.cablegram.blur.opacity is set, but blur.enable is off.";
-      }
-    ];
+    # cablegram's default config file, so a cablegram started by hand gets
+    # the same settings as the service.
+    xdg.configFile.${configPath}.source = configFile;
     systemd.user.services.cablegram = {
       Unit = {
         Description = "USB-C plug cards at the screen edge";
         PartOf = [ "graphical-session.target" ];
         After = [ "graphical-session.target" ];
+        # Puts the settings in the unit, so switching to a generation that
+        # changes them restarts the service to read them.
+        X-Restart-Triggers = [ "${configFile}" ];
       };
       Service = {
-        ExecStart = lib.escapeShellArgs (
-          [ (lib.getExe cfg.package) ] ++ sideArgs ++ monitorArgs ++ blurArgs
-        );
+        # Named, so the service finds the file even when xdg.configHome is
+        # not in its environment, and fails loudly if the file is missing.
+        ExecStart = lib.escapeShellArgs [
+          (lib.getExe cfg.package)
+          "--config"
+          "${config.xdg.configHome}/${configPath}"
+        ];
         Restart = "on-failure";
         # Waits out systemd's default start limit (5 starts in 10 s), so a
         # session that starts before the Type-C ports exist still gets the

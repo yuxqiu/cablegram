@@ -19,14 +19,15 @@ The flake only sees files in the git index, so `git add` new files before runnin
 
 | Layer | Command | What it covers |
 |---|---|---|
-| Unit | `cargo test` | `ucsi` decoding (including captured firmware responses); `cablegram-report` file naming and JSON shape; `cablegram-powerd` connector mapping and report logic against a fake firmware; the popup's card text, tracker timing and attribution, and side resolution |
+| Unit | `cargo test` | `ucsi` decoding (including captured firmware responses); `cablegram-report` file naming and JSON shape; `cablegram-powerd` connector mapping and report logic against a fake firmware; the popup's card text, tracker timing and attribution, side resolution, and its settings (command line over config file, including the file the Home Manager module writes, `crates/cablegram/tests/home-manager-config.toml`) |
 | Fixture integration | `cargo test -p cablegram --test source` | The popup's I/O layer against hand-built sysfs trees and report files, plus source → tracker → card end to end |
-| Nix (what CI runs) | `nix flake check` | Builds both packages; runs every crate's tests (`cargo test --workspace`) in the sandbox; Clippy and rustdoc on the workspace with warnings denied; rustfmt and nixfmt; and the NixOS and Home Manager modules, asserting on the generated services |
+| Nix (what CI runs) | `nix flake check` | Builds both packages; runs every crate's tests (`cargo test --workspace`) in the sandbox; Clippy and rustdoc on the workspace with warnings denied; rustfmt and nixfmt; and the NixOS and Home Manager modules, asserting on the generated services and comparing the Home Manager module's config files with the TOML they must hold |
 | Headless GUI | `scripts/headless-e2e.sh` | The real `cablegram` binary in a headless sway, and in niri nested in it for blur (see below) |
 
 `scripts/headless-e2e.sh` runs the real binary against a fixture tree and "plugs" devices by editing it. It checks that:
 
-- it refuses to start when a port has no side
+- it refuses to start when a port has no side, when the config file has a bad value (the error names the file and line), and when the `--config` file is missing, each with status 2
+- a side from the config file places a card, and `--side` wins over it
 - each card appears on the right edge (grim screenshots) and says the expected text (the popup logs every card)
 - the card slides in (partly drawn early in the animation)
 - it is still visible at 3.5 s and gone after 4 s plus the fade
@@ -38,7 +39,7 @@ The flake only sees files in the git index, so `git add` new files before runnin
 - every monitor shows the card, including one sway adds while the popup runs, and `--monitor` keeps it to the named one, also when that monitor is added while the popup runs (each output captured with `grim -o`)
 - a port that appears after startup makes it exit with status 1
 
-It builds `target/debug/cablegram` first and exits non-zero on failure. `BIN=…` tests another binary instead (e.g. `$(nix build --print-out-paths .#cablegram)/bin/cablegram`); `WORK=…` keeps logs and screenshots there. CI doesn't run it yet: it hasn't been tried on GitHub's runners, and its screenshots are timed against the popup's animations, which assumes a machine that isn't overloaded.
+The whole test session's `XDG_CONFIG_HOME` is a directory under `WORK`, so your own cablegram or GTK config never changes what the checks see. It builds `target/debug/cablegram` first and exits non-zero on failure. `BIN=…` tests another binary instead (e.g. `$(nix build --print-out-paths .#cablegram)/bin/cablegram`); `WORK=…` keeps logs and screenshots there. CI doesn't run it yet: it hasn't been tried on GitHub's runners, and its screenshots are timed against the popup's animations, which assumes a machine that isn't overloaded.
 
 ## Release
 
@@ -54,7 +55,7 @@ d=$(sudo mktemp -d)                                         # root-owned: never 
 sudo ./target/debug/cablegram-powerd --once --output-dir "$d"   # one report per port
 sudo sh -c 'cat "$1"/*.json' _ "$d"           # the glob must expand as root
 sudo ./target/debug/cablegram-powerd                        # keeps watching; writes /run/cablegram
-./target/debug/cablegram                                                  # add --side portN=left|right as needed
+./target/debug/cablegram                                                  # add --side portN=left|right, or set [sides] in ~/.config/cablegram/config.toml
 ```
 
 With `--blur`, a line `cablegram: drawing the cards without blur: …` at startup says which part can't blur (GTK version, `GDK_WAYLAND_DISABLE`, or the compositor). `WAYLAND_DEBUG=1 cablegram --blur 2>&1 | grep blur_region` shows the region GTK sends once a card is up.

@@ -4,17 +4,15 @@
 mod view;
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
-use std::path::PathBuf;
 use std::process::ExitCode;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use cablegram::input::Source;
-use cablegram::model::backdrop::{self, Backdrop, FillOpacity};
-use cablegram::model::observation::PortName;
-use cablegram::model::placement::{self, Monitors, Side, SideError, Sides};
+use cablegram::model::backdrop::{self, Backdrop};
+use cablegram::model::placement::{self, SideError, Sides};
 use cablegram::model::tracker::{Effect, Tracker};
+use cablegram::settings::{self, Args, Settings};
 use clap::Parser;
 use gtk4::{self as gtk, gio, glib, prelude::*};
 use usbeehive::watch::{Watcher, WatcherConfig};
@@ -22,39 +20,6 @@ use usbeehive::watch::{Watcher, WatcherConfig};
 /// Coalesces the burst of uevents one plug produces (CablePeek: `soon()`,
 /// 0.1 s).
 const DEBOUNCE: Duration = Duration::from_millis(100);
-
-#[derive(Parser)]
-struct Args {
-    /// Screen edge for a port's card, e.g. `--side port1=left`. Overrides
-    /// the firmware's physical_location.
-    #[arg(long = "side", value_parser = parse_side)]
-    sides: Vec<(PortName, Side)>,
-    /// Where cablegram-powerd writes its reports.
-    #[arg(long, default_value = cablegram_report::REPORT_DIR)]
-    report_dir: PathBuf,
-    /// Read hardware state from this tree instead of /sys (for tests).
-    #[arg(long, default_value = "/sys", hide = true)]
-    sysfs_root: PathBuf,
-    /// Blur what is behind the cards. Needs GTK 4.24 and a compositor with
-    /// the ext-background-effect protocol; without them, cablegram says why
-    /// and draws plain cards.
-    #[arg(long)]
-    blur: bool,
-    /// How opaque a blurred card's fill is, from 0 (clear) to 1 (opaque).
-    #[arg(long, requires = "blur", default_value_t = FillOpacity::DEFAULT)]
-    blur_opacity: FillOpacity,
-    /// Show the cards only on this monitor, by connector name (e.g. eDP-1;
-    /// repeat for more). Without it, every monitor shows them.
-    #[arg(long = "monitor", value_name = "CONNECTOR")]
-    monitors: Vec<String>,
-}
-
-fn parse_side(arg: &str) -> Result<(PortName, Side), String> {
-    let (port, side) = arg
-        .split_once('=')
-        .ok_or("expected PORT=left or PORT=right")?;
-    Ok((PortName(port.to_string()), side.parse()?))
-}
 
 struct App {
     source: Source,
@@ -87,7 +52,7 @@ impl From<String> for Failure {
 const EXIT_CANNOT_RUN: u8 = 2;
 
 fn main() -> ExitCode {
-    match run(Args::parse()) {
+    match load_settings(Args::parse()).and_then(run) {
         Ok(()) => ExitCode::SUCCESS,
         Err(Failure::CannotRun(e)) => {
             eprintln!("cablegram: {e}");
@@ -100,7 +65,17 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(args: Args) -> Result<(), Failure> {
+/// The settings from `args` and the config file. A bad setting or an
+/// unreadable file needs the user to fix it, so a restart won't help.
+fn load_settings(args: Args) -> Result<Settings, Failure> {
+    let cannot_run = |e: settings::SettingsError| Failure::CannotRun(e.to_string());
+    let file = args.config_file(dirs::config_dir()).map_err(cannot_run)?;
+    let file_settings =
+        settings::parse_config(&file, std::fs::read_to_string(file.path())).map_err(cannot_run)?;
+    Ok(settings::resolve(args, file_settings))
+}
+
+fn run(settings: Settings) -> Result<(), Failure> {
     gtk::init().map_err(|e| format!("cannot start GTK: {e}"))?;
     if !gtk4_layer_shell::is_supported() {
         return Err(Failure::CannotRun(
@@ -126,31 +101,26 @@ fn run(args: Args) -> Result<(), Failure> {
     .map_err(|e| format!("cannot watch udev: {e}"))?;
     // The helper rewrites its reports after every power change; that is a
     // reason to look again even without a uevent here.
-    let monitor = gio::File::for_path(&args.report_dir)
+    let monitor = gio::File::for_path(&settings.report_dir)
         .monitor_directory(gio::FileMonitorFlags::NONE, gio::Cancellable::NONE)
-        .map_err(|e| format!("cannot watch {}: {e}", args.report_dir.display()))?;
+        .map_err(|e| format!("cannot watch {}: {e}", settings.report_dir.display()))?;
 
-    let mut source = Source::new(&args.sysfs_root, &args.report_dir);
+    let mut source = Source::new(&settings.sysfs_root, &settings.report_dir);
     // A reading's time is taken before it starts, here as in `step`.
     let read_at = Instant::now();
     let (initial, firmware) = source.first_reading();
-    let overrides: BTreeMap<_, _> = args.sides.into_iter().collect();
-    let sides = placement::resolve_sides(&firmware, &overrides).map_err(|e| match e {
-        // Needs a `--side`; a restart reads the same firmware.
+    let sides = placement::resolve_sides(&firmware, &settings.sides).map_err(|e| match e {
+        // Needs a side setting; a restart reads the same firmware.
         SideError::Unknown { .. } => Failure::CannotRun(e.to_string()),
         // The port may still appear, once the Type-C driver has loaded.
         SideError::NoSuchPort(_) => Failure::Stopped(e.to_string()),
     })?;
-    let blur = args.blur.then_some(args.blur_opacity);
-    let monitors = match args.monitors.is_empty() {
-        true => Monitors::All,
-        false => Monitors::Named(args.monitors.into_iter().collect()),
-    };
+    let backdrop = backdrop(settings.blur);
     let app = Rc::new(RefCell::new(App {
         source,
         tracker: Tracker::new(initial, read_at),
         sides,
-        overlay: view::Overlay::new(backdrop(blur), monitors),
+        overlay: view::Overlay::new(backdrop, backdrop.fill(settings.opacity), settings.monitors),
         refresh_pending: false,
         main_loop: glib::MainLoop::new(None, false),
         fatal: None,
@@ -181,12 +151,12 @@ fn run(args: Args) -> Result<(), Failure> {
     }
 }
 
-/// The cards' backdrop: blurred with the `blur` fill if asked for and every
-/// part of the chain can do it, otherwise plain, with the reason logged.
-fn backdrop(blur: Option<FillOpacity>) -> Backdrop {
-    let Some(fill) = blur else {
+/// The cards' backdrop: blurred if `blur` asks for it and every part of the
+/// chain can do it, otherwise plain, with the reason logged.
+fn backdrop(blur: bool) -> Backdrop {
+    if !blur {
         return Backdrop::Plain;
-    };
+    }
     let gtk_version = (gtk::major_version(), gtk::minor_version());
     let gdk_wayland_disable = std::env::var("GDK_WAYLAND_DISABLE").ok();
     let checked = backdrop::check_gtk(gtk_version, gdk_wayland_disable.as_deref())
@@ -196,7 +166,7 @@ fn backdrop(blur: Option<FillOpacity>) -> Backdrop {
             backdrop::check_compositor(compositor).map_err(|blocker| blocker.to_string())
         });
     match checked {
-        Ok(()) => Backdrop::Blurred { fill },
+        Ok(()) => Backdrop::Blurred,
         Err(reason) => {
             eprintln!("cablegram: drawing the cards without blur: {reason}");
             Backdrop::Plain

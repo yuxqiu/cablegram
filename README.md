@@ -39,11 +39,11 @@ side a port is on, it refuses to start and says which `sides` entry to add.
 Cards show on every monitor, including one you plug in. To keep them to
 some, list their connector names: `monitors = [ "eDP-1" ];`.
 
-`blur.enable = true;` blurs what is behind the cards, and `blur.opacity`
-(0 to 1, default 0.8) sets how opaque they are over it. Blur needs GTK 4.24
-and a compositor that supports background blur for apps: niri 26.04,
-Hyprland 0.56 or KDE Plasma 6.7 and newer, not Sway. Where blur isn't
-possible, cablegram logs why and draws the usual cards.
+`blur = true;` blurs what is behind the cards. `opacity` (0 to 1) sets how
+opaque the cards are, with or without blur; unset, it is 0.86, or 0.8 over a
+blur. Blur needs GTK 4.24 and a compositor that supports background blur for
+apps: niri 26.04, Hyprland 0.56 or KDE Plasma 6.7 and newer, not Sway. Where
+blur isn't possible, cablegram logs why and draws the usual cards.
 
 ## Build from source
 
@@ -52,12 +52,38 @@ You need Rust 1.89 or newer, `pkg-config`, libudev, GTK 4 and gtk4-layer-shell.
 ```sh
 cargo build --release
 sudo ./target/release/cablegram-powerd &    # optional: charging power
-./target/release/cablegram --side port0=left --side port1=right   # also: --blur, --blur-opacity, --monitor
+./target/release/cablegram --side port0=left --side port1=right   # also: --blur, --opacity, --monitor
 ```
 
 Prebuilt binaries for x86_64 and aarch64 are attached to each GitHub
 release. They need GTK 4.12 or newer and gtk4-layer-shell installed (Ubuntu
 packages it from 24.10).
+
+## Configuration
+
+cablegram reads `$XDG_CONFIG_HOME/cablegram/config.toml` (usually
+`~/.config/cablegram/config.toml`) if it exists, or the file you name with
+`--config PATH`. Every key is optional:
+
+```toml
+monitors = ["eDP-1"]          # like --monitor; without it, every monitor
+report-dir = "/run/cablegram" # like --report-dir
+blur = true                   # like --blur
+opacity = 0.65                # like --opacity; 0.86 if not set, 0.8 over a blur
+
+[sides]                       # like --side port0=left; keep tables last
+port0 = "left"
+port1 = "right"
+```
+
+Command-line flags win over the file, setting by setting: `--side
+port1=left` changes only port1 and keeps the file's other ports, while
+`--monitor` replaces the file's whole `monitors` list. A key cablegram
+doesn't know, or a value it can't use, stops it with an error that names the
+file and line. A flag can't switch off what the file switches on (blur, or a
+`monitors` list); to run without the file's settings, name another file with
+`--config`. The Home Manager module writes this file from its options, so
+with the module on, set them there rather than in the file.
 
 ## Charging power needs a root helper
 

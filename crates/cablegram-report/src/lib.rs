@@ -21,7 +21,8 @@ use ucsi::{NonPdMode, PdContract, PowerRole};
 pub const REPORT_DIR: &str = "/run/cablegram";
 
 /// A `/sys/class/typec` port name, e.g. `port1`.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize)]
+#[serde(transparent)]
 pub struct PortName(pub String);
 
 impl fmt::Display for PortName {

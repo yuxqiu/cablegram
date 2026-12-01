@@ -1,0 +1,10 @@
+# The config file the Home Manager module writes for the settings
+# `everything` in nix/checks.nix; that check compares the two, and
+# cablegram's settings tests read this file.
+blur = true
+monitors = ["eDP-1"]
+opacity = 0.65
+
+[sides]
+port0 = "right"
+port1 = "left"

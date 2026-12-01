@@ -7,7 +7,7 @@ pub mod blur_probe;
 
 use std::collections::BTreeMap;
 
-use cablegram::model::backdrop::Backdrop;
+use cablegram::model::backdrop::{Backdrop, FillOpacity};
 use cablegram::model::card::{Card, LINE_CHARS, Tone};
 use cablegram::model::observation::PortName;
 use cablegram::model::placement::{Monitors, Side};
@@ -49,22 +49,19 @@ window.cablegram { background: transparent; }
 .tone-neutral .marker { background: alpha(white, 0.45); }
 "#;
 
-/// The card's fill at `backdrop`'s opacity, and for a blurred card the blur
+/// The card's fill at opacity `fill`, and for a blurred card the blur
 /// behind it. CablePeek's cards are blurred too (`.ultraThinMaterial`, or
 /// `.glassEffect` on macOS 26). The compositor picks the blur's strength; the
 /// radius only has to reach GTK's threshold for asking it: a blur node of
 /// radius 20 (`BACKGROUND_BLUR_THRESHOLD`, gsk/gskblurutils.c), which GTK
 /// builds from `blur(10px)` (radius twice the CSS value,
 /// gtk/gtkcssfiltervalue.c).
-fn card_fill_css(backdrop: Backdrop) -> String {
+fn card_fill_css(backdrop: Backdrop, fill: FillOpacity) -> String {
     let blur = match backdrop {
         Backdrop::Plain => "",
-        Backdrop::Blurred { .. } => " backdrop-filter: blur(10px);",
+        Backdrop::Blurred => " backdrop-filter: blur(10px);",
     };
-    format!(
-        ".card {{ background: alpha(#1c1c1e, {});{blur} }}",
-        backdrop.fill()
-    )
+    format!(".card {{ background: alpha(#1c1c1e, {fill});{blur} }}")
 }
 
 pub struct Overlay {
@@ -110,8 +107,8 @@ struct CardWidget {
 }
 
 impl Overlay {
-    pub fn new(backdrop: Backdrop, monitors: Monitors) -> Self {
-        let css = format!("{CSS}{}", card_fill_css(backdrop));
+    pub fn new(backdrop: Backdrop, fill: FillOpacity, monitors: Monitors) -> Self {
+        let css = format!("{CSS}{}", card_fill_css(backdrop, fill));
         let provider = gtk::CssProvider::new();
         provider.load_from_string(&css);
         gtk::style_context_add_provider_for_display(

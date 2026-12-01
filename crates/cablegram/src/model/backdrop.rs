@@ -9,38 +9,42 @@
 use std::fmt;
 use std::str::FromStr;
 
-/// How the cards' background is drawn.
+use serde::Deserialize;
+
+/// What is behind the cards' fill.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Backdrop {
-    /// A nearly opaque fill (`FillOpacity::PLAIN`), readable over anything.
+    /// Whatever is on screen, as it is.
     Plain,
-    /// A fill of opacity `fill` over the compositor's blur of what is
-    /// behind the card.
-    Blurred { fill: FillOpacity },
+    /// The compositor's blur of what is behind the card.
+    Blurred,
 }
 
-/// The opacity of a blurred card's fill, from 0 (clear) to 1 (opaque).
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// The opacity of a card's fill, from 0 (clear) to 1 (opaque).
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
+#[serde(try_from = "f32")]
 pub struct FillOpacity(f32);
 
 impl Backdrop {
-    /// How opaque the card's fill is.
-    pub fn fill(self) -> FillOpacity {
-        match self {
+    /// How opaque the card's fill is over this backdrop: the user's
+    /// `chosen` opacity if any, else this backdrop's default.
+    pub fn fill(self, chosen: Option<FillOpacity>) -> FillOpacity {
+        chosen.unwrap_or(match self {
             Backdrop::Plain => FillOpacity::PLAIN,
-            Backdrop::Blurred { fill } => fill,
-        }
+            Backdrop::Blurred => FillOpacity::BLURRED,
+        })
     }
 }
 
 impl FillOpacity {
-    /// A plain card's fill: nearly opaque, readable over anything. A design
-    /// choice.
+    /// The default over a plain backdrop: nearly opaque, readable over
+    /// anything. A design choice.
     pub const PLAIN: FillOpacity = FillOpacity(0.86);
 
-    /// The default: the user's choice of 0.8 or more, so a card stays
-    /// readable over a busy background for anyone who just turns blur on.
-    pub const DEFAULT: FillOpacity = FillOpacity(0.8);
+    /// The default over a blur: lighter, so the blur shows, and at the
+    /// user's choice of 0.8 or more, so a card stays readable over a busy
+    /// background for anyone who just turns blur on.
+    pub const BLURRED: FillOpacity = FillOpacity(0.8);
 
     pub fn value(self) -> f32 {
         self.0
@@ -53,6 +57,18 @@ impl fmt::Display for FillOpacity {
     }
 }
 
+impl TryFrom<f32> for FillOpacity {
+    type Error = String;
+
+    fn try_from(value: f32) -> Result<Self, String> {
+        if (0.0..=1.0).contains(&value) {
+            Ok(FillOpacity(value))
+        } else {
+            Err(format!("{value} is outside 0 to 1"))
+        }
+    }
+}
+
 impl FromStr for FillOpacity {
     type Err = String;
 
@@ -61,11 +77,7 @@ impl FromStr for FillOpacity {
             .trim()
             .parse()
             .map_err(|_| format!("{text:?} isn't a number"))?;
-        if (0.0..=1.0).contains(&value) {
-            Ok(FillOpacity(value))
-        } else {
-            Err(format!("{value} is outside 0 to 1"))
-        }
+        value.try_into()
     }
 }
 
@@ -173,14 +185,18 @@ mod tests {
             Ok(0.8)
         );
         assert_eq!("1".parse::<FillOpacity>().map(FillOpacity::value), Ok(1.0));
-        // As Nix prints a float.
-        assert_eq!(
-            "0.650000".parse::<FillOpacity>().map(FillOpacity::value),
-            Ok(0.65)
-        );
         assert!("1.2".parse::<FillOpacity>().is_err());
         assert!("-0.1".parse::<FillOpacity>().is_err());
         assert!("high".parse::<FillOpacity>().is_err());
+    }
+
+    #[test]
+    fn a_chosen_opacity_wins_over_either_backdrops_default() {
+        let chosen = FillOpacity(0.5);
+        assert_eq!(Backdrop::Plain.fill(Some(chosen)), chosen);
+        assert_eq!(Backdrop::Blurred.fill(Some(chosen)), chosen);
+        assert_eq!(Backdrop::Plain.fill(None), FillOpacity::PLAIN);
+        assert_eq!(Backdrop::Blurred.fill(None), FillOpacity::BLURRED);
     }
 
     #[test]

@@ -5,12 +5,23 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::str::FromStr;
 
+use serde::Deserialize;
+
 use crate::model::observation::PortName;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "String")]
 pub enum Side {
     Left,
     Right,
+}
+
+impl TryFrom<String> for Side {
+    type Error = String;
+
+    fn try_from(s: String) -> Result<Self, String> {
+        s.parse()
+    }
 }
 
 impl FromStr for Side {
@@ -52,12 +63,15 @@ impl fmt::Display for SideError {
                 }
                 write!(
                     f,
-                    "; pass --side {port}=left or --side {port}=right \
-                     (Home Manager: services.cablegram.sides.{port})"
+                    "; pass --side {port}=left or --side {port}=right, or set {port} under \
+                     [sides] in the config file (Home Manager: services.cablegram.sides.{port})"
                 )
             }
             SideError::NoSuchPort(port) => {
-                write!(f, "--side {port}: there is no /sys/class/typec/{port}")
+                write!(
+                    f,
+                    "a side is set for {port}, but there is no /sys/class/typec/{port}"
+                )
             }
         }
     }
@@ -179,7 +193,8 @@ mod tests {
         assert_eq!(
             err.to_string(),
             "port0: firmware gives horizontal_position \"center\"; pass --side port0=left \
-             or --side port0=right (Home Manager: services.cablegram.sides.port0)"
+             or --side port0=right, or set port0 under [sides] in the config file \
+             (Home Manager: services.cablegram.sides.port0)"
         );
     }
 

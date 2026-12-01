@@ -119,3 +119,16 @@
 - Round 16: no medium or high findings. Fixed: two fades on one edge no longer cut each other short (a fading sibling counts as showing); the card's log line is `Display for Card` in the model, with a unit test for its format and escaping.
 - Round 17: bug review no findings. Quality: both card fills come from the model (`Backdrop::fill`, `FillOpacity::PLAIN`) and the view writes the fill rule once; `Contract::object_position`, read only by a test, removed.
 - Round 18: both fresh reviewers found nothing to fix (bug: no findings; quality: no do-this). Applied two optional items: `PowerState::PdCharging(Charging)`, and the placement module doc names monitors too. Declined folding `CompositorBlur` into `BlurBlocker`: it would move the pure, tested compositor check into the untestable Wayland probe.
+
+## 2026-12-01 14:43 UTC
+
+- Config file for the popup (user request): `$XDG_CONFIG_HOME/cablegram/config.toml` or `--config PATH`, TOML via serde, unknown keys refused, errors exit 2 naming the file and line. The command line wins per setting (`--side` per port, `--monitor` the whole list, `--blur-opacity` the opacity and turns blur on). Pure `settings::parse_config` / `settings::resolve`; defaults only in `resolve`.
+- Home Manager module writes the file with `pkgs.formats.toml`, runs `cablegram --config` on it, and restarts on change (`X-Restart-Triggers`). `nix/checks.nix` compares the generated files with expected TOML; one is a fixture the Rust tests parse.
+- e2e: popup's `XDG_CONFIG_HOME` isolated under `WORK`; three new checks (34 total). 128 Cargo tests; mutation checks on the settings tests and the Home Manager check.
+- Thermos round 1 fixed: stray `--help` description, wrong `NoConfigDir` text, `--blur-opacity` needing `--blur` against the per-setting rule, the general merge collapsed into `resolve`, Python dropped from checks.nix, wrong clap-default reason in DECISIONS.
+
+## 2026-12-01 16:01 UTC
+
+- User feedback on the config work: `--blur-opacity` became `--opacity` (file `opacity`, Home Manager `services.cablegram.opacity`), the fill of every card, blurred or not; it no longer turns blur on. Unset, the fill is the drawn backdrop's default (0.86 plain, 0.8 blurred), one rule in `Backdrop::fill`. `blur` is a boolean in the file and Home Manager (was `blur.enable`); the "opacity needs blur.enable" assertion is gone.
+- The Home Manager module leaves unset options out of the generated file; checks cover an empty file, sides only, opacity only, and the fixture.
+- No flags to undo what the file turns on (user: fine).

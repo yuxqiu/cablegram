@@ -25,13 +25,19 @@ if [[ -z "${BIN:-}" ]]; then
   BIN=$(cargo metadata --format-version 1 --no-deps |
     python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')/debug/cablegram
 fi
-WORK=${WORK:-$(mktemp -d)}
+# Absolute, since XDG_CONFIG_HOME below must be: a relative one is ignored
+# (XDG Base Directory Specification), and the popup would read ~/.config.
+WORK=$(realpath -m "${WORK:-$(mktemp -d)}")
 OUT=${OUT:-$WORK/shots}
 SYSFS=$WORK/sysfs
 REPORTS=$WORK/reports
+# The popup reads its default config file from here, never the user's own.
+XDG_CONFIG_HOME=$WORK/config
+export XDG_CONFIG_HOME
+CONFIG=$XDG_CONFIG_HOME/cablegram/config.toml
 # A rerun with the same WORK starts from a clean fixture.
-rm -rf "$SYSFS" "$REPORTS" "$OUT"
-mkdir -p "$OUT" "$REPORTS"
+rm -rf "$SYSFS" "$REPORTS" "$OUT" "$XDG_CONFIG_HOME"
+mkdir -p "$OUT" "$REPORTS" "$(dirname "$CONFIG")"
 # The Wayland socket lives here, and Unix socket paths are limited to 108
 # bytes (sun_path), so this stays a short temp dir even when WORK is long.
 XDG_RUNTIME_DIR=$(mktemp -d)
@@ -212,7 +218,27 @@ wait_exit "no side for port0"
 grep -q -- "--side port0=left" "$WORK/popup.log" || fail "startup error doesn't name the fix: $(cat "$WORK/popup.log")"
 echo "ok: refuses to start without a side for port0"
 
-start_popup --side port0=right
+#    A config file it can't use stops it with status 2 as well, naming the
+#    file and the line at fault: a bad value in the default file, and a
+#    --config file that doesn't exist.
+printf '[sides]\nport0 = "top"\n' >"$CONFIG"
+start_popup
+wait_exit "bad config value"
+(( EXIT_STATUS == 2 )) || fail "bad config value: expected exit status 2, got $EXIT_STATUS"
+grep -qF "$CONFIG: TOML parse error" "$WORK/popup.log" && grep -qF 'port0 = "top"' "$WORK/popup.log" ||
+  fail "bad config value: error doesn't name the file and line: $(cat "$WORK/popup.log")"
+echo "ok: refuses to start with a bad value in the config file, naming it"
+start_popup --config "$WORK/missing.toml"
+wait_exit "missing --config"
+(( EXIT_STATUS == 2 )) || fail "missing --config: expected exit status 2, got $EXIT_STATUS"
+grep -qF "cannot read $WORK/missing.toml" "$WORK/popup.log" ||
+  fail "missing --config: error doesn't name the file: $(cat "$WORK/popup.log")"
+echo "ok: refuses to start when the --config file is missing"
+
+# From here on, the config file puts port0 on the right. Checks 1 to 4 run
+# with it alone; later ones pass --side port0=left, which must win over it.
+printf '[sides]\nport0 = "right"\n' >"$CONFIG"
+start_popup
 wait_for_log "cablegram: ready" >/dev/null
 grim "$OUT/idle.png"
 
@@ -232,7 +258,7 @@ grim "$OUT/display-hidden.png"
 expect_none display-hidden left
 unplug_display
 
-# 3. A USB 2 stick on port0 (right edge, from --side). Its window was hidden
+# 3. A USB 2 stick on port0 (right edge, from the config file). Its window was hidden
 #    before, so this also checks the slide-in plays: a sixth of the way in
 #    (the revealer eases out, so most of the card is already in by half),
 #    only part of the card is drawn.
@@ -263,6 +289,7 @@ stop_popup
 # 5. Two ports on the same edge stack their cards: the display, then the
 #    stick a moment later, as a person would plug them. The cards differ in
 #    width, so the check is on height: two cards stand taller than one.
+#    --side port0=left wins over the config file's right.
 start_popup --side port0=left
 wait_for_log "cablegram: ready" >/dev/null
 plug_display
@@ -271,6 +298,7 @@ sleep_until "$(echo "$display_at + $PLUG_LOOKBACK" | bc -l)"
 plug_stick
 shot_card stacked "port0: 480 Mb/s"
 expect_card stacked left
+expect_none stacked right
 grep -q "port1: 90 W" "$WORK/popup.log" && fail "stacked: the display's devices moved to the stick's card"
 single=$(height display left)
 both=$(height stacked left)

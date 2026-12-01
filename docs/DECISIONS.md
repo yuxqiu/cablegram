@@ -309,3 +309,46 @@ Replaces the storage-first rule from CablePeek (the slowest drive headed the car
 **Why:** The user asked for it. How much blur shows through is a matter of taste and of what is usually behind the cards. The default stays at the user's earlier choice of 0.8 or more, and lives only in `FillOpacity::DEFAULT`: the Home Manager option is unset by default and passes `--blur-opacity` only when set.
 
 **Rejected:** Keeping `blur` a boolean with a separate `blurOpacity`: Home Manager options group a feature's settings under one attribute, and 0.1.0 is hours old. No compatibility shim, per the project's rules.
+
+## 2026-12-01: Settings come from a TOML config file, with the command line winning setting by setting
+
+Replaces how the Home Manager module passed its settings: as `--side`, `--monitor`, `--blur` and `--blur-opacity` flags in the unit's `ExecStart` ("Cards show on every monitor by default", "A blurred card's opacity is an option"). The blur and opacity settings are in the next entry.
+
+**What:**
+- The popup reads `$XDG_CONFIG_HOME/cablegram/config.toml` (`dirs::config_dir`: `XDG_CONFIG_HOME` if absolute, else `~/.config`), or the file named with `--config PATH`. Keys: `report-dir`, `monitors`, `[sides]` (port = `"left"` or `"right"`), `blur` and `opacity`. `--sysfs-root` stays command-line only (tests).
+- Merge rule: a setting is a leaf of the file (`report-dir`, `monitors`, each port under `sides`, `blur`, `opacity`). A flag replaces the leaf it names; the rest come from the file, then the defaults. `--side port1=left` replaces port1's side and keeps the file's port0; `--monitor X` replaces the whole `monitors` list.
+- Defaults live only in `settings::resolve` (`REPORT_DIR`, every monitor, no sides, no blur), except the opacity's, which depends on the backdrop (next entry). The flags have no clap defaults: with clap's derive API a default looks like a typed value and would hide the file (telling them apart takes `ArgMatches::value_source`, beside the derive, which `Option` fields make unnecessary); their help states the defaults in words, and a test checks the words against the constants.
+- Errors stop the popup with exit status 2 (`EXIT_CANNOT_RUN`: a restart reads the same file): an unknown key (`deny_unknown_fields`), a bad value (the message is toml's, after the file's path: line, the line itself, and what is wrong), an unreadable file, and a `--config` file that doesn't exist. A missing default file means no settings.
+- Parsing and merging are pure (`settings::parse_config` takes the read's result, `settings::resolve` takes argv and the file's `FileSettings`, and states each setting's precedence in one expression); `main.rs` only reads the file. Each value's rule keeps one home: `Side` and `FillOpacity` deserialize through their own `FromStr`/`TryFrom`.
+- The Home Manager module writes the file as `xdg.configFile."cablegram/config.toml"` with `pkgs.formats.toml`, holding only the options that are set (cablegram's defaults cover the rest), runs `cablegram --config <xdg.configHome>/cablegram/config.toml`, and lists the generated file in `X-Restart-Triggers`.
+
+**Why:**
+- The user asked for a config file with the command line on top.
+- TOML: what `serde` with the `toml` crate reads, with spans in its errors, and what `pkgs.formats.toml` writes. `toml` 1.2.3 was already in `Cargo.lock` through the GTK build scripts.
+- Per-leaf replacement is one rule for every setting. Merging lists instead would leave the command line no way to narrow `monitors`; replacing all of `sides` because one port is named would drop the file's other ports, and with them start-up (a port without a side stops the popup).
+- Home Manager: writing the file means a `cablegram` started by hand gets the service's settings, and the README documents one schema. `--config` is named because `xdg.configHome` reaches the service's environment only with `xdg.enable` (Home Manager `modules/misc/xdg`, `systemd.user.sessionVariables`), and a named file that is missing is an error rather than silently no settings. Without the restart trigger, a switch that only changes the file would leave the running service on the old settings; Home Manager documents `X-Restart-Triggers` for this (`modules/systemd.nix`), and its swayr module does the same.
+- `nix/checks.nix` compares each generated file with the TOML it must hold (both parsed with `builtins.fromTOML` and rewritten by `pkgs.formats.toml`, then compared byte for byte), and one of them is `crates/cablegram/tests/home-manager-config.toml`, which the popup's tests parse: the module and the parser can't drift apart unnoticed.
+
+**Limits:** A flag can't switch off what the file switches on: there is no `--no-blur`, and no flag for "every monitor" over a file's `monitors`. `--config` with another file is the way out.
+
+**Rejected:**
+- *Keep the flags in `ExecStart`.* Works, but a hand-started `cablegram` wouldn't see the settings, and there would be two ways for the module to say the same thing.
+- *`--config` pointing at the store path, with no `xdg.configFile`.* Restarts for free, but a hand-started `cablegram` gets none of the settings.
+- *A clap `default_value` on each flag.* With the derive API the file could then never apply: every run would carry the defaults as if typed. Reading `value_source` from `ArgMatches` would work, at the cost of a second parse path.
+- *Hand-reading `XDG_CONFIG_HOME`.* `dirs` already does it as the spec says (relative paths ignored).
+
+## 2026-12-01: One opacity setting for the cards' fill, blurred or not; blur is a plain switch
+
+Replaces "A blurred card's opacity is an option" (`--blur-opacity`, `services.cablegram.blur = { enable; opacity; }`) and the plain card's fixed fill from "Blur comes from GTK's CSS backdrop filter…".
+
+**What:**
+- `--opacity` (file: `opacity`; Home Manager: `services.cablegram.opacity`, 0 to 1) sets the fill of every card, over a blur or not. It doesn't turn blur on.
+- Unset, the fill is the default of the backdrop actually drawn: `FillOpacity::PLAIN` (0.86) over a plain backdrop, `FillOpacity::BLURRED` (0.8) over a blur. The rule is `Backdrop::fill` (model, unit-tested); `main.rs` applies it after the blur check, so `--blur` on a compositor that can't blur draws the plain default.
+- Blur is a boolean: `--blur`, `blur = true` in the file, `services.cablegram.blur = true` in Home Manager (was `blur.enable`). The Home Manager assertion "opacity needs blur.enable" is gone: there is no illegal combination left.
+- The Home Manager module leaves unset options (`sides`, `monitors`, `blur`, `opacity`) out of the config file.
+
+**Why:** The user asked for one opacity option that applies with and without blur, and for unset options to stay out of the generated file. The two defaults stay: 0.86 is the plain card's design choice, readable over anything; 0.8 is the user's earlier choice of 0.8 or more over a blur ("Blur comes from GTK's CSS backdrop filter…"). Choosing by the backdrop actually drawn, not by the request, keeps the plain card as readable as before when blur isn't possible and no opacity is set.
+
+**Rejected:**
+- *One default for both (0.8 or 0.86).* 0.8 makes every plain card lighter than before; 0.86 makes a blurred card show less blur than the user chose.
+- *Keeping `blur = { enable; }` in Home Manager.* With opacity gone from it, the group holds one boolean. No compatibility shim, per the project's rules.

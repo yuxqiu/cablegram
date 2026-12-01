@@ -28,9 +28,8 @@ let
   };
   powerdUnit = nixos.config.systemd.units."cablegram-powerd.service".unit;
 
-  # Home Manager isn't an input; its `systemd.user.services` and
-  # `assertions` options are stubbed so the module's own logic is what gets
-  # checked.
+  # Home Manager isn't an input; its `systemd.user.services` and `xdg`
+  # options are stubbed so the module's own logic is what gets checked.
   popupConfig =
     settings:
     (lib.evalModules {
@@ -39,9 +38,11 @@ let
         self.homeManagerModules.default
         {
           options.systemd.user.services = lib.mkOption { type = lib.types.attrsOf lib.types.anything; };
-          options.assertions = lib.mkOption { type = lib.types.listOf lib.types.anything; };
+          options.xdg.configFile = lib.mkOption { type = lib.types.attrsOf lib.types.anything; };
+          options.xdg.configHome = lib.mkOption { type = lib.types.str; };
         }
         {
+          xdg.configHome = "/home/user/.config";
           services.cablegram = {
             enable = true;
           }
@@ -50,28 +51,44 @@ let
       ];
     }).config;
   popupService = settings: (popupConfig settings).systemd.user.services.cablegram;
-  failedAssertions =
-    settings: builtins.filter (check: !check.assertion) (popupConfig settings).assertions;
+  popupConfigFile = settings: (popupConfig settings).xdg.configFile."cablegram/config.toml".source;
   sides = {
     port0 = "right";
     port1 = "left";
   };
-  plainService = popupService { inherit sides; };
-  blurredService = popupService {
-    inherit sides;
-    blur = {
-      enable = true;
-      opacity = 0.65;
-    };
-  };
-  blurredDefaultService = popupService {
-    inherit sides;
-    blur.enable = true;
-  };
-  laptopOnlyService = popupService {
+  # The file this gives is the fixture cablegram's own tests read
+  # (`settings::tests::the_home_manager_config_file_parses`).
+  everything = {
     inherit sides;
     monitors = [ "eDP-1" ];
+    blur = true;
+    opacity = 0.65;
   };
+  # The TOML each case's config file must hold: only the options that are
+  # set. Both go through the same TOML writer before they are compared, so
+  # only the data counts.
+  expectedConfigs = [
+    {
+      settings = { };
+      expected = "";
+    }
+    {
+      settings = { inherit sides; };
+      expected = ''
+        [sides]
+        port0 = "right"
+        port1 = "left"
+      '';
+    }
+    {
+      settings.opacity = 0.5;
+      expected = "opacity = 0.5";
+    }
+    {
+      settings = everything;
+      expected = builtins.readFile ../crates/cablegram/tests/home-manager-config.toml;
+    }
+  ];
 
   # Workspace-wide checks reuse the cablegram package's sources, vendored
   # crates and build inputs, and replace its build with one command.
@@ -130,35 +147,29 @@ in
 
   home-manager-module =
     let
-      expected =
-        extra:
-        lib.escapeShellArgs (
-          [
-            (lib.getExe self.packages.${system}.cablegram)
-            "--side"
-            "port0=right"
-            "--side"
-            "port1=left"
-          ]
-          ++ extra
-        );
+      service = popupService everything;
     in
-    assert plainService.Service.ExecStart == expected [ ];
     assert
-      blurredService.Service.ExecStart == expected [
-        "--blur"
-        "--blur-opacity"
-        "0.650000"
+      service.Service.ExecStart == lib.escapeShellArgs [
+        (lib.getExe self.packages.${system}.cablegram)
+        "--config"
+        "/home/user/.config/cablegram/config.toml"
       ];
-    assert blurredDefaultService.Service.ExecStart == expected [ "--blur" ];
-    assert failedAssertions { blur.enable = true; } == [ ];
-    assert failedAssertions { blur.opacity = 0.6; } != [ ];
-    assert
-      laptopOnlyService.Service.ExecStart == expected [
-        "--monitor"
-        "eDP-1"
-      ];
-    assert plainService.Install.WantedBy == [ "graphical-session.target" ];
-    assert plainService.Service.RestartPreventExitStatus == 2;
-    pkgs.runCommand "cablegram-home-manager-module" { } "touch $out";
+    assert service.Unit.X-Restart-Triggers == [ "${popupConfigFile everything}" ];
+    assert service.Install.WantedBy == [ "graphical-session.target" ];
+    assert service.Service.RestartPreventExitStatus == 2;
+    pkgs.runCommand "cablegram-home-manager-module" { } ''
+      ${lib.concatMapStrings (
+        case:
+        let
+          expected = (pkgs.formats.toml { }).generate "expected-config.toml" (
+            builtins.fromTOML case.expected
+          );
+        in
+        ''
+          cmp ${popupConfigFile case.settings} ${expected}
+        ''
+      ) expectedConfigs}
+      touch $out
+    '';
 }
