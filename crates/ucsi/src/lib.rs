@@ -126,11 +126,17 @@ impl std::error::Error for ParseError {}
 impl Response {
     /// Parses the debugfs text. The kernel prints
     /// `"0x%016llx%016llx\n"` with the high 64 bits first (`debugfs.c`,
-    /// `ucsi_resp_show`); the message itself is little-endian.
+    /// `ucsi_resp_show`); the message itself is little-endian. Only that
+    /// exact text is taken: 32 lowercase hex digits after `0x`, and the
+    /// newline.
     pub fn parse(text: &str) -> Result<Self, ParseError> {
         let err = || ParseError(text.to_string());
-        let hex = text.trim().strip_prefix("0x").ok_or_else(err)?;
-        if hex.len() != 32 {
+        let hex = text
+            .strip_suffix('\n')
+            .and_then(|text| text.strip_prefix("0x"))
+            .ok_or_else(err)?;
+        let lower_hex = |b: u8| b.is_ascii_digit() || (b'a'..=b'f').contains(&b);
+        if hex.len() != 32 || !hex.bytes().all(lower_hex) {
             return Err(err());
         }
         let high = u64::from_str_radix(&hex[..16], 16).map_err(|_| err())?;
@@ -599,9 +605,9 @@ mod tests {
 
     // Captured on the test laptop with a USB4 monitor charging it
     // (`docs/hardware-findings.md`).
-    const CAPTURED_PDOS: &str = "0x000641c20004b12c0002d12c2f81912c";
-    const CAPTURED_PDOS_5_TO_7: &str = "0x00000000000000000000000000000000";
-    const CAPTURED_STATUS: &str = "0x0000000000000001438709c2402b0000";
+    const CAPTURED_PDOS: &str = "0x000641c20004b12c0002d12c2f81912c\n";
+    const CAPTURED_PDOS_5_TO_7: &str = "0x00000000000000000000000000000000\n";
+    const CAPTURED_STATUS: &str = "0x0000000000000001438709c2402b0000\n";
 
     #[test]
     fn encodes_the_pdo_query_that_was_run_by_hand() {
@@ -735,11 +741,26 @@ mod tests {
     }
 
     #[test]
+    fn takes_only_the_exact_text_the_kernel_prints() {
+        let good = "0x000641c20004b12c0002d12c2f81912c\n";
+        assert!(Response::parse(good).is_ok());
+        for junk in [
+            "0x000641c20004b12c0002d12c2f81912c",
+            " 0x000641c20004b12c0002d12c2f81912c\n",
+            "0x000641C20004B12C0002D12C2F81912C\n",
+            "0x+00641c20004b12c0002d12c2f81912c\n",
+            "0x000641c20004b12c0002d12c2f81912\n",
+        ] {
+            assert!(Response::parse(junk).is_err(), "{junk:?}");
+        }
+    }
+
+    #[test]
     fn connector_status_reads_rdo_and_mode() {
         let first_word: u32 = (3 << 16) | (1 << 19); // PD mode, connected
         let rdo: u32 = 0x4007_09c2;
         let low = (u64::from(rdo) << 32) | u64::from(first_word);
-        let r = Response::parse(&format!("0x{:016x}{low:016x}", 0)).unwrap();
+        let r = Response::parse(&format!("0x{:016x}{low:016x}\n", 0)).unwrap();
         assert_eq!(
             r.connector_status(),
             ConnectorStatus::Connected {
@@ -752,7 +773,7 @@ mod tests {
     #[test]
     fn connector_status_without_pd_and_as_source() {
         let first_word: u32 = (5 << 16) | (1 << 19) | (1 << 20); // Type-C 3 A, connected, source
-        let r = Response::parse(&format!("0x{:016x}{:016x}", 0, first_word)).unwrap();
+        let r = Response::parse(&format!("0x{:016x}{:016x}\n", 0, first_word)).unwrap();
         assert_eq!(
             r.connector_status(),
             ConnectorStatus::Connected {
@@ -765,7 +786,7 @@ mod tests {
     #[test]
     fn unconnected_status_ignores_the_other_fields() {
         let first_word: u32 = 3 << 16; // PD mode bits set, but not connected
-        let r = Response::parse(&format!("0x{:016x}{:016x}", 0, first_word)).unwrap();
+        let r = Response::parse(&format!("0x{:016x}{:016x}\n", 0, first_word)).unwrap();
         assert_eq!(r.connector_status(), ConnectorStatus::Disconnected);
     }
 

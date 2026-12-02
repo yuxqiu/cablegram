@@ -1,6 +1,6 @@
 //! The cards on screen and where each is in its animation: per screen edge,
-//! one flat column in `CardId` order (by port, the port's card before its
-//! devices' cards). Pure: time comes in as an argument.
+//! one flat column in `CardId` order (by receptacle, its own card before
+//! its devices' cards). Pure: time comes in as an argument.
 //!
 //! A card slides in from its screen edge, and its slot (the card and the gap
 //! above it) opens with it, so the cards above make room as it comes. It
@@ -9,7 +9,7 @@
 //! blur behind it (a region that is blurred or not:
 //! `ext-background-effect-v1` has no strength or opacity) always matches
 //! what is drawn and moves with it. Cards hidden at the same moment (a
-//! port's cards when it is unplugged) leave together.
+//! receptacle's cards when it is unplugged) leave together.
 
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
@@ -254,7 +254,7 @@ fn ease_in_out_cubic(t: f32) -> f32 {
 mod tests {
     use super::*;
     use crate::model::card::Tone;
-    use crate::model::observation::PortName;
+    use crate::model::observation::{PortName, Receptacle};
     use crate::model::tracker::CardAbout;
 
     fn card(text: &str) -> Card {
@@ -267,8 +267,8 @@ mod tests {
 
     fn port(name: &str) -> CardId {
         CardId {
-            port: PortName(name.into()),
-            about: CardAbout::Port,
+            receptacle: Receptacle::TypeC(PortName(name.into())),
+            about: CardAbout::Receptacle,
         }
     }
 

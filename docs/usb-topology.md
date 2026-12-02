@@ -7,7 +7,7 @@ How Linux arranges USB devices in sysfs, how to read names such as `3-5:1.0`, an
 - **Host controller**: the chip that runs USB, usually an xHCI controller on PCI.
 - **Bus**: one numbered tree of USB devices. An xHCI controller registers **two buses**, one for USB 2 (up to 480 Mb/s) and one for USB 3, because USB 2 and USB 3 run on separate wires.
 - **Root hub** (`usbN`): a virtual hub that stands for the controller's own sockets. Its `maxchild` attribute is its number of ports.
-- **Port** (`usbN-portM`): one downstream socket of a hub. Its `connect_type` says how it is wired: `hotplug` (a socket you can plug into), `hardwired` (a built-in device such as the camera) or `not used`.
+- **Port** (`usbN-portM`): one downstream socket of a hub. Its `connect_type` says how it is wired: `hotplug` (a socket you can plug into), `hardwired` (a built-in device such as the camera), `not used`, or `unknown` when the firmware doesn't say (`connect_type_show`, drivers/usb/core/port.c).
 - **Device**: anything attached to a port. A **hub** is a device too, with ports of its own, which is how the tree grows deeper.
 - **Configuration**: a device's operating mode. A device almost always has one, number 1.
 - **Interface**: one function inside a configuration, such as the video part of a webcam. Each interface gets its own driver.
@@ -66,11 +66,11 @@ A USB-C socket appears as `/sys/class/typec/portN`. That directory comes from a 
 
 Behind one USB-C socket there are usually:
 
-- a USB 2 root port, such as `usb3-port6`
-- its USB 3 peer, such as `usb4-port1`
+- a USB 2 root port, such as `usb1-port2`
+- a USB 3 root port, such as `usb2-port2`, which may be on another controller, and then is not its `peer` (docs/port-mapping.md)
 - possibly a USB4/Thunderbolt port. Thunderbolt routers use their own names, `<domain>-<route in hex>`: the host router is `0-0`, and a dock one cable away might be `0-1` (`drivers/thunderbolt/switch.c`, `"%u-%llx"`).
 
-The only link the kernel gives between the two worlds is a `connector` symlink on a USB port (or a USB4 port), pointing at the Type-C port (`port.c`, `"connector"`). The kernel creates it only when the firmware's ACPI data matches. Without it, nothing says which socket a device on a root-hub port came through, which is why cablegram falls back to plug timing for those (docs/port-mapping.md). A device behind a hub needs no guess of its own: it came through the same socket as the device on the root-hub port above it, such as `3-2` for `3-2.1`.
+The only link the kernel gives between the two worlds is a `connector` symlink on a USB port (or a USB4 port), pointing at the Type-C port (`port.c`, `"connector"`). The kernel creates it only when the firmware's ACPI data matches. Without it, nothing says which socket a device on a root-hub port came through, which is why cablegram uses plug timing for those, and else the root-hub port's own USB socket (docs/port-mapping.md). A device behind a hub needs no guess of its own: it came through the same socket as the device on the root-hub port above it, such as `3-2` for `3-2.1`.
 
 ## Sources
 

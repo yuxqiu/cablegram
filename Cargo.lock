@@ -417,17 +417,18 @@ dependencies = [
  "cablegram-report",
  "clap",
  "dirs",
- "env_logger",
  "fontconfig",
  "iced",
  "iced_exwlshell",
  "iced_graphics",
  "iced_wayland_subscriber",
  "iced_wgpu",
+ "log",
  "rustix 1.1.6",
  "serde",
  "serde_json",
  "tempfile",
+ "thiserror 2.0.21",
  "tokio",
  "toml",
  "ucsi",
@@ -442,6 +443,7 @@ version = "0.2.0"
 dependencies = [
  "cablegram-report",
  "clap",
+ "log",
  "ucsi",
  "usbeehive",
 ]
@@ -450,6 +452,9 @@ dependencies = [
 name = "cablegram-report"
 version = "0.2.0"
 dependencies = [
+ "env_logger",
+ "log",
+ "rustix 1.1.6",
  "serde",
  "serde_json",
  "tempfile",

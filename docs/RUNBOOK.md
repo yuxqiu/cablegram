@@ -19,29 +19,30 @@ The flake only sees files in the git index, so `git add` new files before runnin
 
 | Layer | Command | What it covers |
 |---|---|---|
-| Unit | `cargo test` | `ucsi` decoding (including captured firmware responses); `cablegram-report` file naming and JSON shape; `cablegram-powerd` connector mapping and report logic against a fake firmware; the popup's card rules, its inventory of what is plugged in (attribution, startup state, media) through the tracker, card timing, side resolution, and its settings (command line over config file, including the file the Home Manager module writes, `crates/cablegram/tests/home-manager-config.toml`) |
-| Fixture integration | `cargo test -p cablegram --test source` | The popup's I/O layer against hand-built sysfs trees and report files, plus source → tracker → card end to end |
+| Unit | `cargo test` | `ucsi` decoding (including captured firmware responses); `cablegram-report` file naming and JSON shape, the kernel text rules (`kernel_text`) and log line format and journal check (`log_setup`); `cablegram-powerd` connector mapping and report logic against a fake firmware; the popup's card rules, its inventory of what is plugged in (attribution, startup state, media), directly and through the tracker, card timing, side resolution, and its settings (command line over config file, including the file the Home Manager module writes, `crates/cablegram/tests/home-manager-config.toml`) |
+| Fixture integration | `cargo test -p cablegram --test source --test pipeline` | The popup's I/O layer against hand-built sysfs trees and report files, and what it logs (`source`); source → tracker → card end to end (`pipeline`); the fixture is `tests/common/mod.rs` |
 | Nix (what CI runs) | `nix flake check` | Builds both packages; runs every crate's tests (`cargo test --workspace`) in the sandbox; Clippy and rustdoc on the workspace with warnings denied; rustfmt and nixfmt; and the NixOS and Home Manager modules, asserting on the generated services and comparing the Home Manager module's config files with the TOML they must hold |
 | Headless GUI | `scripts/headless-e2e.sh` | The real `cablegram` binary in a headless sway, and in niri nested in it for blur (see below) |
 | GPU | `scripts/gpu-translucency-check.sh` | The cards' translucency on the real GPU, with Vulkan and with OpenGL (see below) |
 
 `scripts/headless-e2e.sh` runs the real binary against a fixture tree and "plugs" devices by editing it. It checks that:
 
-- it refuses to start when a port has no side, when the config file has a bad value (the error names the file and line), when the `--config` file is missing, when the report directory can't be watched, without libwayland-client (skipped for a `BIN` that finds it through its RUNPATH), without a GPU driver, and without a font, each with status 2; with no compositor at `WAYLAND_DISPLAY` it exits with status 1, so a service restart can try again
+- it starts when a port has no usable side (it takes the left), and refuses to start when the config file has a bad value (the error names the file and line), when the `--config` file is missing, when the report directory can't be watched, without libwayland-client (skipped for a `BIN` that finds it through its RUNPATH), without a GPU driver, and without a font, each with status 2; with no compositor at `WAYLAND_DISPLAY` it exits with status 1, so a service restart can try again
 - the card's font is the one fontconfig picks for `sans-serif`, with the configuration's rules applied
 - a side from the config file places a card, and `--side` wins over it
 - each card appears on the right edge (grim screenshots) and says the expected text (the popup logs every card)
-- the card slides in sideways from the edge (partly drawn and narrower early in the animation)
+- nothing shows 1 s after a plug, before its reading has settled; then the card slides in sideways from the edge (partly drawn and narrower early in the animation)
 - it is still visible at 3.5 s and gone after 4 s plus the slide-out, and it leaves by sliding off the screen edge (screenshots taken back to back catch it cut off by the edge)
 - unplugging removes it before its 4 s timer would have (measured from when it was shown)
 - two cards on one edge stack, and when the lower one is unplugged the upper one glides down once it has slid out (screenshots taken back to back catch it partway)
 - a card shown after another on its edge has left sits at the bottom edge, with no gap, at its own width
 - a hub with two drives, an empty card reader and a keyboard shows three cards (the hub's and one per drive); a stick plugged into the hub after the 8 s update window gets its own card, and unplugging the hub removes it before its timer
-- a hub already plugged in when the popup starts gets no cards, nor do the drives in it, but a stick plugged into it later does (the fixture links the hub's root-hub port to port0; without that link nothing is placed)
+- a drive in a USB-A socket (a USB 3 pair of root-hub ports joined as peers) gets a card named after the socket, on the side `--side` sets by the pair's other name, and loses it when taken out
+- a hub already plugged in when the popup starts gets no cards, nor do the drives in it, but a stick plugged into it later does (the fixture links the hub's root-hub port to port0, so the cards are port0's; without that link they would be its socket's)
 - `--blur` on sway logs that the compositor can't blur and still shows the card
 - `--blur` in niri (nested in the headless sway, rendering with Mesa's software driver) gives the card's surface a blur region, and without `--blur` there is none; the check reads the libwayland protocol log (`WAYLAND_DEBUG=1`), since a solid background can't show blur
 - every monitor shows the card, including one sway adds while the popup runs, and `--monitor` keeps it to the named one, also when that monitor is added while the popup runs (each output captured with `grim -o`)
-- a port that appears after startup makes it exit with status 1
+- a port that appears after startup, with a side set for it before it existed, gets its cards on that side, and the popup keeps running
 
 The whole test session's `XDG_CONFIG_HOME` is a directory under `WORK`, so your own cablegram config never changes what the checks see. The popup draws with OpenGL on Mesa's software driver (`WGPU_BACKEND=gl LIBGL_ALWAYS_SOFTWARE=1`), since the headless sway has no GPU, and draws the cards in Fira Sans from the dev shell (`CABLEGRAM_E2E_CARD_FONTS`, through a fontconfig file under `WORK`), so the screenshots don't depend on the machine's fonts. It builds `target/debug/cablegram` first and exits non-zero on failure. `BIN=…` tests another binary instead (e.g. `$(nix build --print-out-paths .#cablegram)/bin/cablegram`); `WORK=…` keeps logs and screenshots there. CI doesn't run it yet: it hasn't been tried on GitHub's runners, and its screenshots are timed against the popup's animations, which assumes a machine that isn't overloaded.
 
@@ -68,7 +69,7 @@ The crop boxes come from `magick $S/display.png -fuzz 4% -trim info:` (and the s
 1. Set `version` in `[workspace.package]` of `Cargo.toml` (every crate and the Nix packages read it from there), commit, push.
 2. Publish a GitHub release tagged `vX.Y.Z` with the same version. `.github/workflows/release.yml` checks the tag against `Cargo.toml`, builds and tests both binaries for x86_64 and aarch64 on Ubuntu 22.04, so they need glibc 2.35 or newer, and uploads `cablegram-vX.Y.Z-<arch>-linux.tar.gz` with a checksum.
 
-What users need to run the binaries is in README.md ("Build from source").
+What users need to run the binaries is in README.md ("Other distributions").
 
 ## Run on real hardware
 
@@ -77,7 +78,7 @@ d=$(sudo mktemp -d)                                         # root-owned: never 
 sudo ./target/debug/cablegram-powerd --once --output-dir "$d"   # one report per port
 sudo sh -c 'cat "$1"/*.json' _ "$d"           # the glob must expand as root
 sudo ./target/debug/cablegram-powerd                        # keeps watching; writes /run/cablegram
-./target/debug/cablegram                                                  # add --side portN=left|right, or set [sides] in ~/.config/cablegram/config.toml
+./target/debug/cablegram                                                  # add --side portN=left|right (or usbX-portY=... for a USB socket), or set [sides] in ~/.config/cablegram/config.toml
 ```
 
 At startup, `cablegram` logs the GPU adapter and the font it uses. With `--blur`, a line `cablegram: drawing the cards without blur: …` says why the compositor can't blur. `WAYLAND_DEBUG=1 cablegram --blur 2>&1 | grep blur_region` shows the regions sent once a card is up. `RUST_LOG=iced_wgpu=info` adds wgpu's adapter and surface-format choice. cablegram prefers the low-power GPU; `WGPU_POWER_PREF=high` picks the other, and `WGPU_BACKEND=gl` or `vulkan` picks the backend.

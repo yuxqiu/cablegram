@@ -11,7 +11,9 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
-use cablegram_powerd::{AcpiChild, SysfsPort, read_port_power, ucsi_connector_for_node};
+use cablegram_powerd::{
+    AcpiChild, SysfsPort, acpi_status, read_port_power, ucsi_connector_for_node,
+};
 use cablegram_report::{PortName, PortPower, write_report};
 use clap::Parser;
 use ucsi::{Command, Connector, Response};
@@ -41,15 +43,16 @@ struct Args {
 const EXIT_CANNOT_RUN: u8 = 2;
 
 fn main() -> ExitCode {
+    cablegram_report::log_setup::init("cablegram-powerd");
     let args = Args::parse();
     if let Err(reason) = check_can_run() {
-        eprintln!("cablegram-powerd can't run here: {reason}");
+        log::error!("can't run here: {reason}");
         return ExitCode::from(EXIT_CANNOT_RUN);
     }
     match run(&args) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("{e}");
+            log::error!("{e}");
             ExitCode::FAILURE
         }
     }
@@ -103,7 +106,10 @@ fn run(args: &Args) -> io::Result<()> {
 /// Reads every port and rewrites every report, even unchanged ones: the
 /// file's time tells cablegram the report was made after the plug it is
 /// showing (an unplug and replug inside one debounce leaves the contents
-/// unchanged). Errors are logged once, when they first appear.
+/// unchanged). Errors are logged once, when they first appear: the helper
+/// reads again on every `power_supply` uevent, which a laptop's battery
+/// sends by itself, so a lasting firmware error would otherwise repeat
+/// while nothing is plugged.
 fn publish(
     manager: &mut DeviceManager,
     output_dir: &Path,
@@ -111,12 +117,15 @@ fn publish(
 ) -> io::Result<()> {
     manager.refresh();
     for port in manager.typec_ports() {
-        let name = PortName(port.port_name.clone());
+        // usbeehive lists the `portN` entries of /sys/class/typec only.
+        let Some(name) = PortName::parse(&port.port_name) else {
+            continue;
+        };
         let power = port_power(port).unwrap_or_else(|message| PortPower::Error { message });
         if let PortPower::Error { message } = &power
             && previous.get(&name) != Some(&power)
         {
-            eprintln!("{name}: {message}");
+            log::warn!("{name}: {message}");
         }
         write_report(output_dir, &name, &power)?;
         previous.insert(name, power);
@@ -157,9 +166,7 @@ fn ucsi_connector(port_dir: &Path) -> Result<Connector, String> {
             let status_file = entry.path().join("status");
             let status = match fs::read_to_string(&status_file) {
                 Ok(text) => Some(
-                    text.trim()
-                        .parse::<u64>()
-                        .map_err(|e| format!("{}: {e}", status_file.display()))?,
+                    acpi_status(&text).map_err(|e| format!("{}: {e}", status_file.display()))?,
                 ),
                 Err(e) if e.kind() == io::ErrorKind::NotFound => None,
                 Err(e) => return Err(format!("{}: {e}", status_file.display())),
@@ -169,13 +176,13 @@ fn ucsi_connector(port_dir: &Path) -> Result<Connector, String> {
     }
     let port_name = port_node
         .file_name()
-        .map(|n| n.to_string_lossy())
-        .unwrap_or_default();
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| format!("{}: has no ACPI device name", port_node.display()))?;
     let children = children.iter().map(|(name, status)| AcpiChild {
         name,
         status: *status,
     });
-    ucsi_connector_for_node(&port_name, children)
+    ucsi_connector_for_node(port_name, children)
 }
 
 /// The debugfs files of one UCSI device: `command` takes a command and

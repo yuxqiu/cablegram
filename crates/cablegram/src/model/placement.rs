@@ -1,13 +1,12 @@
 //! Where the cards go: which monitors show them, and which screen edge each
-//! port's card takes.
+//! receptacle's cards take.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt;
 use std::str::FromStr;
 
 use serde::Deserialize;
 
-use crate::model::observation::PortName;
+use crate::model::observation::{Receptacle, ReceptacleName, SideFacts};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
 #[serde(try_from = "String")]
@@ -36,47 +35,6 @@ impl FromStr for Side {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
-pub enum SideError {
-    /// A port with no usable side. The firmware's `physical_location` is
-    /// often placeholder data (docs/DECISIONS.md), so the user is asked.
-    Unknown {
-        port: PortName,
-        firmware_says: Option<String>,
-    },
-    /// A side was given for a port this machine doesn't have.
-    NoSuchPort(PortName),
-}
-
-impl fmt::Display for SideError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            SideError::Unknown {
-                port,
-                firmware_says,
-            } => {
-                match firmware_says {
-                    Some(value) => {
-                        write!(f, "{port}: firmware gives horizontal_position {value:?}")?
-                    }
-                    None => write!(f, "{port}: firmware gives no physical_location")?,
-                }
-                write!(
-                    f,
-                    "; pass --side {port}=left or --side {port}=right, or set {port} under \
-                     [sides] in the config file (Home Manager: services.cablegram.sides.{port})"
-                )
-            }
-            SideError::NoSuchPort(port) => {
-                write!(
-                    f,
-                    "a side is set for {port}, but there is no /sys/class/typec/{port}"
-                )
-            }
-        }
-    }
-}
-
 /// Which monitors show the cards.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Monitors {
@@ -98,65 +56,130 @@ impl Monitors {
     }
 }
 
-/// The screen edge of every port present at startup. Sides are resolved
-/// once; a port that appears later has none.
+/// The side a receptacle takes when neither the user nor its firmware
+/// gives one: the user's choice ("Sides are permissive",
+/// docs/DECISIONS.md).
+pub const DEFAULT_SIDE: Side = Side::Left;
+
+/// The screen edge of each receptacle of a reading (`resolve_sides`).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Sides(BTreeMap<PortName, Side>);
+pub struct Sides(BTreeMap<Receptacle, Side>);
 
 impl Sides {
-    pub fn side(&self, port: &PortName) -> Option<Side> {
-        self.0.get(port).copied()
+    /// The side of `receptacle`; `DEFAULT_SIDE` for one the reading didn't
+    /// have.
+    pub fn side(&self, receptacle: &Receptacle) -> Side {
+        self.0.get(receptacle).copied().unwrap_or(DEFAULT_SIDE)
     }
 }
 
-/// Each port's side: the user's choice where given, else the firmware's
-/// `physical_location/horizontal_position` when it is `left` or `right`.
-pub fn resolve_sides(
-    firmware: &BTreeMap<PortName, Option<String>>,
-    overrides: &BTreeMap<PortName, Side>,
-) -> Result<Sides, SideError> {
-    if let Some(port) = overrides.keys().find(|port| !firmware.contains_key(port)) {
-        return Err(SideError::NoSuchPort(port.clone()));
-    }
-    firmware
-        .iter()
-        .map(|(port, position)| {
-            let side = overrides
-                .get(port)
+/// The user's sides by receptacle name, from the command line and from the
+/// config file. They stay apart until a reading gives a USB socket's two
+/// names, so that the command line wins by either name.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SideChoices {
+    pub command_line: BTreeMap<ReceptacleName, Side>,
+    pub config_file: BTreeMap<ReceptacleName, Side>,
+}
+
+/// Each receptacle's side, from `receptacles` (`Observation::receptacles`):
+/// the command line's choice, else the config file's, each by the
+/// receptacle's own name, else by its peer's (the other half of a USB
+/// socket); else the firmware's side, else `DEFAULT_SIDE`. A choice for a
+/// name no receptacle has is kept for when one appears, such as a socket on
+/// a dock's own controller.
+pub fn resolve_sides<'a>(
+    receptacles: impl IntoIterator<Item = (Receptacle, SideFacts<'a>)>,
+    choices: &SideChoices,
+) -> Sides {
+    let sides = receptacles
+        .into_iter()
+        .map(|(receptacle, facts)| {
+            let name = receptacle.name();
+            let side = [&choices.command_line, &choices.config_file]
+                .into_iter()
+                .find_map(|layer| {
+                    layer
+                        .get(&name)
+                        .or_else(|| facts.peer.and_then(|peer| layer.get(peer)))
+                })
                 .copied()
-                .or_else(|| position.as_deref().and_then(|v| v.parse().ok()))
-                .ok_or_else(|| SideError::Unknown {
-                    port: port.clone(),
-                    firmware_says: position.clone(),
-                })?;
-            Ok((port.clone(), side))
+                .or(facts.firmware_side)
+                .unwrap_or(DEFAULT_SIDE);
+            (receptacle, side)
         })
-        .collect::<Result<_, _>>()
-        .map(Sides)
+        .collect();
+    Sides(sides)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::observation::{Observation, PortName, SocketFacts, TypeCPort, UsbSocket};
 
-    fn port(name: &str) -> PortName {
-        PortName(name.into())
+    fn port(name: &str) -> Receptacle {
+        Receptacle::TypeC(PortName(name.into()))
     }
 
-    fn firmware(entries: &[(&str, Option<&str>)]) -> BTreeMap<PortName, Option<String>> {
-        entries
-            .iter()
-            .map(|(p, v)| (port(p), v.map(String::from)))
-            .collect()
+    fn socket(name: &str) -> Receptacle {
+        Receptacle::Usb(UsbSocket(name.into()))
+    }
+
+    fn name(name: &str) -> ReceptacleName {
+        ReceptacleName(name.into())
+    }
+
+    /// A reading with the Type-C ports named, with their firmware sides
+    /// (none for "center" or "unknown", `input::sysfs`).
+    fn firmware(entries: &[(&str, Option<Side>)]) -> Observation {
+        let mut observation = Observation::default();
+        for (p, v) in entries {
+            let port = TypeCPort {
+                plugged: false,
+                firmware_side: *v,
+            };
+            observation
+                .typec_ports
+                .insert(PortName(p.to_string()), port);
+        }
+        observation
+    }
+
+    /// `observation` with a USB 3 socket: usb3-port6, paired with
+    /// usb4-port1.
+    fn with_socket(mut observation: Observation, side: Option<Side>) -> Observation {
+        let facts = SocketFacts {
+            peer: Some(name("usb4-port1")),
+            firmware_side: side,
+        };
+        observation
+            .sockets
+            .insert(UsbSocket("usb3-port6".into()), facts);
+        observation
+    }
+
+    fn resolve(observation: &Observation, choices: &SideChoices) -> Sides {
+        resolve_sides(observation.receptacles(), choices)
+    }
+
+    fn choices(entries: &[(&str, Side)]) -> BTreeMap<ReceptacleName, Side> {
+        entries.iter().map(|(n, s)| (name(n), *s)).collect()
+    }
+
+    /// Choices from the config file only.
+    fn overrides(entries: &[(&str, Side)]) -> SideChoices {
+        SideChoices {
+            config_file: choices(entries),
+            ..SideChoices::default()
+        }
     }
 
     #[test]
-    fn firmware_side_is_the_default_and_overrides_win() {
-        let fw = firmware(&[("port0", Some("left")), ("port1", Some("left"))]);
-        let overrides = BTreeMap::from([(port("port1"), Side::Right)]);
-        let sides = resolve_sides(&fw, &overrides).unwrap();
-        assert_eq!(sides.side(&port("port0")), Some(Side::Left));
-        assert_eq!(sides.side(&port("port1")), Some(Side::Right));
+    fn a_choice_wins_over_the_firmware_side() {
+        let fw = firmware(&[("port0", Some(Side::Left)), ("port1", Some(Side::Left))]);
+        let sides = resolve(&fw, &overrides(&[("port1", Side::Right)]));
+        assert_eq!(sides.side(&port("port0")), Side::Left);
+        assert_eq!(sides.side(&port("port1")), Side::Right);
     }
 
     #[test]
@@ -170,35 +193,59 @@ mod tests {
     }
 
     #[test]
-    fn a_port_that_appears_later_has_no_side() {
-        let sides = resolve_sides(&firmware(&[("port0", Some("left"))]), &BTreeMap::new()).unwrap();
-        assert_eq!(sides.side(&port("port0")), Some(Side::Left));
-        assert_eq!(sides.side(&port("port2")), None);
+    fn without_a_usable_side_a_receptacle_takes_the_default() {
+        let fw = with_socket(firmware(&[("port0", None), ("port1", None)]), None);
+        let sides = resolve(&fw, &SideChoices::default());
+        for receptacle in [port("port0"), port("port1"), socket("usb3-port6")] {
+            assert_eq!(sides.side(&receptacle), DEFAULT_SIDE);
+        }
+        // Nor does one the reading didn't have need one.
+        assert_eq!(sides.side(&port("port2")), DEFAULT_SIDE);
     }
 
     #[test]
-    fn center_without_override_is_an_error_naming_the_fix() {
-        let err =
-            resolve_sides(&firmware(&[("port0", Some("center"))]), &BTreeMap::new()).unwrap_err();
-        assert_eq!(
-            err.to_string(),
-            "port0: firmware gives horizontal_position \"center\"; pass --side port0=left \
-             or --side port0=right, or set port0 under [sides] in the config file \
-             (Home Manager: services.cablegram.sides.port0)"
+    fn a_choice_for_a_receptacle_that_is_not_there_is_kept_for_when_it_is() {
+        let choices = overrides(&[("port2", Side::Right)]);
+        let sides = resolve(&firmware(&[("port0", Some(Side::Left))]), &choices);
+        assert_eq!(sides.side(&port("port0")), Side::Left);
+        let later = resolve(
+            &firmware(&[("port0", Some(Side::Left)), ("port2", None)]),
+            &choices,
         );
+        assert_eq!(later.side(&port("port2")), Side::Right);
     }
 
     #[test]
-    fn override_covers_a_port_without_firmware_data() {
-        let overrides = BTreeMap::from([(port("port0"), Side::Left)]);
-        let sides = resolve_sides(&firmware(&[("port0", None)]), &overrides).unwrap();
-        assert_eq!(sides.side(&port("port0")), Some(Side::Left));
+    fn a_socket_takes_a_side_set_by_either_name_its_own_first() {
+        let fw = with_socket(firmware(&[]), Some(Side::Left));
+        assert_eq!(
+            resolve(&fw, &SideChoices::default()).side(&socket("usb3-port6")),
+            Side::Left
+        );
+        for name in ["usb3-port6", "usb4-port1"] {
+            let sides = resolve(&fw, &overrides(&[(name, Side::Right)]));
+            assert_eq!(sides.side(&socket("usb3-port6")), Side::Right);
+        }
+        let both = overrides(&[("usb3-port6", Side::Right), ("usb4-port1", Side::Left)]);
+        assert_eq!(resolve(&fw, &both).side(&socket("usb3-port6")), Side::Right);
     }
 
     #[test]
-    fn override_for_a_missing_port_is_an_error() {
-        let overrides = BTreeMap::from([(port("port9"), Side::Left)]);
-        let err = resolve_sides(&firmware(&[("port0", Some("left"))]), &overrides).unwrap_err();
-        assert_eq!(err, SideError::NoSuchPort(port("port9")));
+    fn the_command_line_wins_over_the_file_by_either_name() {
+        let fw = with_socket(firmware(&[]), None);
+        for (in_file, on_command_line) in
+            [("usb3-port6", "usb4-port1"), ("usb4-port1", "usb3-port6")]
+        {
+            let choices = SideChoices {
+                command_line: choices(&[(on_command_line, Side::Right)]),
+                config_file: choices(&[(in_file, Side::Left)]),
+            };
+            let side = resolve(&fw, &choices).side(&socket("usb3-port6"));
+            assert_eq!(
+                side,
+                Side::Right,
+                "file {in_file}, command line {on_command_line}"
+            );
+        }
     }
 }

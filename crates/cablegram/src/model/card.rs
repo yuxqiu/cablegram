@@ -4,21 +4,23 @@
 //! USB devices tunnelled through them.
 //!
 //! Each card is about one device and shows that device's own link.
-//! A port shows its own card (`port_card`), about the device at the port
-//! (`device_at_port`) and the port's power, or the power alone with no data
-//! device; and a card for each other device on the port that `gets_card`
-//! picks (`device_cards`).
+//! A receptacle shows its own card, about the device at it
+//! (`device_at_receptacle`): a Type-C port's card (`port_card`) with the
+//! port's power, or the power alone with no data device, and a USB
+//! socket's (`socket_card`); and a card for each other device on it that
+//! `gets_card` picks (`device_cards`).
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::time::Instant;
 
 use cablegram_report::PortPower;
 use ucsi::{NonPdMode, Pdo, PowerRole};
 
 use crate::model::inventory::PowerReport;
 use crate::model::observation::{
-    Attachment, Device, DeviceId, DeviceKind, Medium, Usb4Link, Usb4Protocol, UsbCapability,
-    UsbClass,
+    Attachment, Device, DeviceId, DeviceKind, Medium, RootPort, Usb4Link, Usb4Protocol, UsbAccess,
+    UsbCapability, UsbClass,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,50 +54,96 @@ pub enum Tone {
     /// Slow storage, a device held back by its link, or a charger without
     /// USB-PD.
     Warning,
-    /// Nothing measured yet, or power drawn from this machine without
-    /// USB-PD.
+    /// No power data, or power drawn from this machine without USB-PD.
     Neutral,
 }
 
-/// How long the port has been plugged in, as far as the card cares.
+/// Whether USB-PD may still start on the port.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Phase {
-    /// Data may still be arriving.
-    Detecting,
-    Settled,
+pub enum UsbPdPhase {
+    /// The plug is younger than the spec's limit for a USB-PD source to
+    /// wait for an answer (`tracker::NEGOTIATION_LIMIT`), so a port without
+    /// a USB-PD contract may still get one, `until` then.
+    Negotiating { until: Instant },
+    /// USB-PD can no longer start: what the power report says stays.
+    UsbPdOver,
 }
 
-/// The port's card, given `devices`, the devices on the port: the device
-/// at the port (`device_at_port`) with the port's power when this machine
-/// charges from it, or, with no data device, the power alone.
-pub fn port_card(devices: &[(&DeviceId, &Device)], power: PowerReport<'_>, phase: Phase) -> Card {
-    let power = PowerState::new(power, phase);
-    match device_at_port(devices) {
-        Some((_, device)) => device_card(device, power.charging()),
-        None => power.render(),
+/// What a receptacle's own card shows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OwnCard {
+    Shows(Card),
+    /// The Type-C port's card would show power without USB-PD while USB-PD
+    /// may still start, `until` then (`port_card`).
+    AwaitsUsbPd {
+        until: Instant,
+    },
+}
+
+/// The Type-C port's card, given `devices`, the devices on the port: the
+/// device at the port (`device_at_receptacle`) with the port's power when
+/// this machine charges from it, or, with no data device, the power alone.
+/// While USB-PD may still start (`UsbPdPhase::Negotiating`), a card whose power
+/// USB-PD may still change awaits it instead: power this machine draws
+/// without a contract, or a power-only card without one; a data device this
+/// machine powers doesn't wait, as its card shows no power.
+pub fn port_card(
+    devices: &[(&DeviceId, &Device)],
+    power: PowerReport<'_>,
+    phase: UsbPdPhase,
+) -> OwnCard {
+    let power = PowerState::new(power);
+    let device = device_at_receptacle(devices).map(|(_, device)| device);
+    // Power without a USB-PD contract that USB-PD may still change: what
+    // this machine draws, whether or not the card would draw a line for
+    // it, and what it gives a device that only draws power, whose card is
+    // that power alone. What it gives a data device isn't on its card.
+    let awaits_usb_pd = match (device, power) {
+        (_, PowerState::SlowCharging { .. }) | (None, PowerState::SlowPowering { .. }) => true,
+        (Some(_), PowerState::SlowPowering { .. })
+        | (
+            _,
+            PowerState::PdCharging(_)
+            | PowerState::PdPowering { .. }
+            | PowerState::HelperNotRunning
+            | PowerState::NoReport,
+        ) => false,
+    };
+    match (phase, device) {
+        (UsbPdPhase::Negotiating { until }, _) if awaits_usb_pd => OwnCard::AwaitsUsbPd { until },
+        (_, Some(device)) => OwnCard::Shows(device_card(device, power.charging())),
+        (_, None) => OwnCard::Shows(power.render()),
     }
 }
 
-/// The cards of the other devices on the port, by device: one for each
-/// device besides the device at the port that `gets_card` picks. A device
+/// The card of `device`, the device at a USB socket
+/// (`device_at_receptacle`), with no power, which a USB socket doesn't
+/// report.
+pub fn socket_card(device: &Device) -> Card {
+    device_card(device, None)
+}
+
+/// The cards of the other devices on the receptacle, by device: one for
+/// each device besides the device at it that `gets_card` picks. A device
 /// without one, such as a card reader whose medium came out, isn't there.
 pub fn device_cards(devices: &[(&DeviceId, &Device)]) -> BTreeMap<DeviceId, Card> {
-    let at_port = device_at_port(devices).map(|(id, _)| id);
-    let port_superspeed = reaches_superspeed(devices);
+    let at_receptacle = device_at_receptacle(devices).map(|(id, _)| id);
+    let superspeed = reaches_superspeed(devices);
     devices
         .iter()
-        .filter(|(id, device)| Some(*id) != at_port && gets_card(device, port_superspeed))
+        .filter(|(id, device)| Some(*id) != at_receptacle && gets_card(device, superspeed))
         .map(|(id, device)| ((*id).clone(), device_card(device, None)))
         .collect()
 }
 
-/// The device whose card is the port's: the USB4 router if the port has
+/// The device whose card is the receptacle's: the USB4 router if there is
 /// one (it carries every tunnelled USB device), else the fastest USB device
-/// on a root-hub port. A USB 3 hub's two halves are both on root-hub ports;
-/// the faster one stands for the hub, and the other is a hub, which
+/// on a root-hub port that the kernel has authorized, else the fastest
+/// blocked one. A USB 3 hub's two halves are both on root-hub ports; the
+/// working, faster one stands for the hub, and the other is a hub, which
 /// `gets_card` leaves out, so the hub shows as one card. `None` when the
-/// port has no data device.
-pub fn device_at_port<'a>(
+/// receptacle has no data device.
+pub fn device_at_receptacle<'a>(
     devices: &[(&'a DeviceId, &'a Device)],
 ) -> Option<(&'a DeviceId, &'a Device)> {
     let fastest = |keep: fn(&Device) -> bool| {
@@ -105,58 +153,76 @@ pub fn device_at_port<'a>(
             .filter(|(_, d)| keep(d))
             .max_by_key(|(_, d)| d.link_kbps())
     };
-    fastest(|d| matches!(d.kind, DeviceKind::Usb4(_))).or_else(|| {
-        fastest(|d| {
-            matches!(d.kind, DeviceKind::Usb { .. })
-                && matches!(d.attachment, Attachment::AtRoot { .. })
-        })
-    })
+    fastest(|d| matches!(d.kind, DeviceKind::Usb4(_)))
+        .or_else(|| fastest(|d| on_root_hub_port(d) && is_authorized_usb(d)))
+        .or_else(|| fastest(on_root_hub_port))
 }
 
-/// Whether any USB device on the port runs at SuperSpeed or faster
-/// (`SLOW_LINK_KBPS` and up). When none does, the port's link itself is
-/// USB 2, as when a monitor gives all four lanes to DisplayPort, and the
-/// port's card shows that with its headline.
+/// Whether any authorized USB device on the receptacle runs at SuperSpeed
+/// or faster (`SLOW_LINK_KBPS` and up). When none does, the receptacle's
+/// link itself is USB 2 for what can use it, as when a monitor gives all
+/// four lanes to DisplayPort, or its hub's USB 3 half is blocked, and the
+/// receptacle's card shows that with its headline.
 fn reaches_superspeed(devices: &[(&DeviceId, &Device)]) -> bool {
     devices.iter().any(|(_, device)| {
-        matches!(device.kind, DeviceKind::Usb { link_kbps, .. } if link_kbps >= SLOW_LINK_KBPS)
+        is_authorized_usb(device)
+            && matches!(device.kind, DeviceKind::Usb { link_kbps, .. } if link_kbps >= SLOW_LINK_KBPS)
     })
 }
 
-/// Whether a device on the port, other than the device at the port (whose
-/// card is the port's), gets a card of its own. It does when it is
-/// something the user waits on or can fix:
+/// A USB device on a root-hub port.
+fn on_root_hub_port(device: &Device) -> bool {
+    matches!(device.kind, DeviceKind::Usb { .. })
+        && matches!(
+            device.attachment,
+            Attachment::Root(RootPort::RootHub { .. })
+        )
+}
+
+/// A USB device the kernel has authorized.
+fn is_authorized_usb(device: &Device) -> bool {
+    matches!(
+        device.kind,
+        DeviceKind::Usb {
+            access: UsbAccess::Authorized(_),
+            ..
+        }
+    )
+}
+
+/// Whether a device on the receptacle, other than the device at it (whose
+/// card is the receptacle's), gets a card of its own. It does when
+/// it is something the user waits on or can fix:
 /// - a drive holding a medium;
 /// - a device held back to a slower link than it supports, when the hold
-///   is its own: plugged in by the user (not marked built in by its hub),
-///   on a port that reaches SuperSpeed elsewhere (`port_superspeed`).
-///   A built-in part of a dock, or anything behind a port that is USB 2
-///   as a whole, is held back by the dock or the port, not by its own
-///   socket or cable.
+///   is its own: its own socket or cable holds it back, which another
+///   socket or cable can fix. A part built into its dock or monitor, or
+///   anything on a receptacle that doesn't reach SuperSpeed as a whole
+///   (`receptacle_reaches_superspeed`),
+///   is held back by its dock or the receptacle instead;
+/// - a device the kernel hasn't authorized, which the user can allow,
+///   unless it is a part built into its dock or monitor: the user didn't
+///   plug it in, and a system that keeps it blocked would show its card on
+///   every plug.
 ///
-/// Everything else a dock or a monitor brings (input devices, audio,
-/// cameras, network, billboard, its hubs, an empty card reader) gets none.
-/// A USB4 router is always the device at its port: only routers one cable
-/// away are read.
-fn gets_card(device: &Device, port_superspeed: bool) -> bool {
+/// Everything else (input devices, audio, cameras, network, billboard,
+/// hubs, blocked or not, an empty card reader) gets none. A USB4 router is
+/// always the device at its port: only routers one cable away are read.
+fn gets_card(device: &Device, receptacle_reaches_superspeed: bool) -> bool {
+    let DeviceKind::Usb { access, .. } = device.kind else {
+        return false;
+    };
     let built_in = matches!(
         device.attachment,
         Attachment::BehindHub { built_in: true, .. }
     );
-    match device.kind {
-        DeviceKind::Usb {
-            class: UsbClass::Hub,
-            ..
-        }
-        | DeviceKind::Usb4(_) => false,
-        DeviceKind::Usb {
-            class: UsbClass::Storage(Medium::Inserted),
-            ..
-        } => true,
-        DeviceKind::Usb { .. } => {
-            matches!(slow_link(device), Some(SlowLink::HeldBack { .. }))
-                && !built_in
-                && port_superspeed
+    match access {
+        UsbAccess::Authorized(UsbClass::Hub) | UsbAccess::Blocked { hub: true } => false,
+        UsbAccess::Authorized(UsbClass::Storage(Medium::Inserted)) => true,
+        UsbAccess::Blocked { hub: false } => !built_in,
+        UsbAccess::Authorized(_) => {
+            let held_back = matches!(slow_link(device), Some(SlowLink::HeldBack { .. }));
+            held_back && !built_in && receptacle_reaches_superspeed
         }
     }
 }
@@ -171,6 +237,9 @@ struct Charging {
 
 /// What the device line says about the link, after the device's name.
 enum LinkFact {
+    /// The kernel hasn't authorized the device: nothing else about it
+    /// matters until the user allows it.
+    NotAuthorized,
     Slow(SlowLink),
     Usb4(Usb4Link),
 }
@@ -197,20 +266,26 @@ pub const LINE_CHARS: usize = 44;
 /// link below this is also below SuperSpeed.
 const SLOW_LINK_KBPS: u32 = 1_000_000;
 
-/// What the card says about a device's link: a slow link worth a warning
-/// (`slow_link`), or a USB4 link's protocol and lanes.
+/// What the card says about a device's link: that it isn't authorized, a
+/// slow link worth a warning (`slow_link`), or a USB4 link's protocol and
+/// lanes.
 fn link_fact(device: &Device) -> Option<LinkFact> {
     match device.kind {
+        DeviceKind::Usb {
+            access: UsbAccess::Blocked { .. },
+            ..
+        } => Some(LinkFact::NotAuthorized),
         DeviceKind::Usb { .. } => slow_link(device).map(LinkFact::Slow),
         DeviceKind::Usb4(link) => Some(LinkFact::Usb4(link)),
     }
 }
 
 /// A USB link below `SLOW_LINK_KBPS` that is worth a warning: storage, or
-/// a SuperSpeed device held back. A slow mouse is normal.
+/// a SuperSpeed device held back. A slow mouse is normal, and a blocked
+/// device's link isn't in use.
 fn slow_link(device: &Device) -> Option<SlowLink> {
     let DeviceKind::Usb {
-        class,
+        access: UsbAccess::Authorized(class),
         capability,
         link_kbps,
     } = device.kind
@@ -245,7 +320,7 @@ fn slow_link_name(kbps: u32) -> &'static str {
 fn device_card(device: &Device, charging: Option<Charging>) -> Card {
     let link = link_fact(device);
     let tone = match link {
-        Some(LinkFact::Slow(_)) => Tone::Warning,
+        Some(LinkFact::NotAuthorized | LinkFact::Slow(_)) => Tone::Warning,
         Some(LinkFact::Usb4(_)) | None => Tone::Good,
     };
     let device_parts =
@@ -299,6 +374,7 @@ impl LinkFact {
     /// The fact as one or more parts, each kept whole on a line.
     fn parts(&self) -> Vec<String> {
         match self {
+            LinkFact::NotAuthorized => vec!["blocked (not authorized)".into()],
             LinkFact::Slow(slow) => vec![slow.text()],
             LinkFact::Usb4(link) => {
                 let protocol = link.protocol.map(|protocol| match protocol {
@@ -326,6 +402,7 @@ impl Charging {
 }
 
 /// The port's power, reduced to what the card shows.
+#[derive(Clone, Copy)]
 enum PowerState {
     /// A USB-PD contract that charges this machine.
     PdCharging(Charging),
@@ -341,7 +418,6 @@ enum PowerState {
     SlowPowering {
         mw: Option<u32>,
     },
-    Detecting,
     HelperNotRunning,
     /// The helper has nothing to show: no report yet, a stale one, or an
     /// error it logged.
@@ -349,13 +425,9 @@ enum PowerState {
 }
 
 impl PowerState {
-    /// While detecting, only a USB-PD contract is believed. Type-C power
-    /// comes first and USB-PD follows within about 0.5 s (CablePeek,
-    /// `refresh()`), so a 5 V level or a missing report may be about to
-    /// change.
-    fn new(report: PowerReport<'_>, phase: Phase) -> Self {
-        match (report, phase) {
-            (PowerReport::Known(PortPower::Contract { role, contract }), _) => {
+    fn new(report: PowerReport<'_>) -> Self {
+        match report {
+            PowerReport::Known(PortPower::Contract { role, contract }) => {
                 let mw = contract.contract().power_mw();
                 let source_pdos = contract.source_pdos();
                 match role {
@@ -371,28 +443,26 @@ impl PowerState {
                     PowerRole::Source => PowerState::PdPowering { mw },
                 }
             }
-            (_, Phase::Detecting) => PowerState::Detecting,
-            (PowerReport::HelperNotRunning, Phase::Settled) => PowerState::HelperNotRunning,
-            (PowerReport::Known(PortPower::NoPowerDelivery { role, mode }), Phase::Settled) => {
+            PowerReport::HelperNotRunning => PowerState::HelperNotRunning,
+            PowerReport::Known(PortPower::NoPowerDelivery { role, mode }) => {
                 let mw = five_volt_power_mw(*mode);
                 match role {
                     PowerRole::Sink => PowerState::SlowCharging { mw },
                     PowerRole::Source => PowerState::SlowPowering { mw },
                 }
             }
-            (
-                PowerReport::Missing
-                | PowerReport::Known(PortPower::Disconnected | PortPower::Error { .. }),
-                Phase::Settled,
-            ) => PowerState::NoReport,
+            PowerReport::Missing
+            | PowerReport::Known(PortPower::Disconnected | PortPower::Error { .. }) => {
+                PowerState::NoReport
+            }
         }
     }
 
     /// The card when no data device is on the port: a charger, or a device
     /// that only draws power.
-    fn render(self) -> Card {
+    fn render(&self) -> Card {
         let five_volts = |mw: Option<u32>| mw.map_or_else(|| "5 V".into(), watts);
-        let (headline, line, tone) = match self {
+        let (headline, line, tone) = match *self {
             PowerState::PdCharging(Charging { mw, charger_max_mw }) => (
                 watts(mw),
                 Some(format!("USB-PD charger{}", up_to("", &charger_max_mw))),
@@ -411,7 +481,6 @@ impl PowerState {
                 Some("Powering the device, no USB-PD".into()),
                 Tone::Neutral,
             ),
-            PowerState::Detecting => ("Detecting …".into(), None, Tone::Neutral),
             PowerState::HelperNotRunning => (
                 "No data".into(),
                 Some("Power data needs cablegram-powerd".into()),
@@ -439,7 +508,11 @@ impl PowerState {
                 mw,
                 charger_max_mw: None,
             }),
-            _ => None,
+            PowerState::SlowCharging { mw: None }
+            | PowerState::PdPowering { .. }
+            | PowerState::SlowPowering { .. }
+            | PowerState::HelperNotRunning
+            | PowerState::NoReport => None,
         }
     }
 }

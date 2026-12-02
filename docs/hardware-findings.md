@@ -80,6 +80,19 @@ With kernel lockdown on, debugfs refuses files that have any mode bit beyond rea
 | 1st: the monitor misbehaved (its own fault) | Detecting … → 4.5 W · Powering the device → 90 W · USB-PD charger | The monitor first drew power from the laptop, then charged it, but no USB4 data link came up, so the card correctly showed power only. The helper logged one connector mismatch while the roles swapped; the next refresh cleared it. |
 | 2nd: working | Detecting … → 40 Gb/s · USB4 · (monitor name) · charging at 90 W, in the card wording at the time | Correct. |
 
+## Plug timing of the USB4 monitor (2026-12-01)
+
+A plug of the USB4 monitor into `port1`, its hub coming up at USB 2 only, as the popup's journal logged it (`journalctl --user -u cablegram -o short-precise`), from the "Detecting …" line:
+
+| Time | Card | Gap |
+|---|---|---|
+| 0 | Detecting … | |
+| +0.41 s | 4.5 W · Powering the device (this laptop the source, USB-PD at 5 V) | 0.41 s |
+| +1.89 s | 480 Mb/s · USB2.1 Hub · USB 3 hub on a USB 2.0 link | 1.48 s |
+| +2.60 s | the same, charging at 90 W (this laptop the sink) | 0.71 s |
+
+The kernel logged the hub's enumeration at +1.35 s to +1.75 s. The power roles swapped 2.2 s after the first contract: the laptop took the source role first, agreed a 5 V contract, and a power-role swap then made the monitor the source. Linux shows nothing of a swap before it completes (`UCSI_CONSTAT_POWER_DIR_CHANGE`, `ucsi_handle_connector_change`, drivers/usb/typec/ucsi/ucsi.c, v6.18). The kernel gave the monitor's USB-PD object (`/sys/class/usb_power_delivery/pd2`) no capabilities on this laptop. The longest gap, 1.48 s, is what `tracker::QUIET` (2 s) is chosen to exceed.
+
 ## What sysfs says about a USB device's version
 
 Checked against Linux v6.18.65 (`drivers/usb/core/sysfs.c`, `drivers/usb/core/hub.c`, `Documentation/ABI/`):

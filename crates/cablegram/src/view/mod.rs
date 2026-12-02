@@ -175,8 +175,8 @@ impl EdgeSurfaces {
                 .values()
                 .map(|n| n.as_deref().unwrap_or("(no name yet)"))
                 .collect();
-            eprintln!(
-                "cablegram: no chosen monitor is connected (connected: {}); cards show once one is",
+            log::warn!(
+                "no chosen monitor is connected (connected: {}); cards show once one is",
                 names.join(", ")
             );
         }

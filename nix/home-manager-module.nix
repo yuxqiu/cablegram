@@ -22,7 +22,7 @@ let
 in
 {
   options.services.cablegram = {
-    enable = lib.mkEnableOption "cablegram, a card at the screen edge when something is plugged into a USB-C port";
+    enable = lib.mkEnableOption "cablegram, a card at the screen edge when something is plugged into a USB port";
     package = lib.mkOption {
       type = lib.types.package;
       default = self.packages.${pkgs.stdenv.hostPlatform.system}.cablegram;
@@ -42,9 +42,12 @@ in
         port1 = "left";
       };
       description = ''
-        Screen edge for each Type-C port's card, by its /sys/class/typec name.
-        Overrides the firmware's physical_location, which is often placeholder
-        data. cablegram refuses to start if a port has neither.
+        Screen edge for the cards of each Type-C port, by its /sys/class/typec
+        name, and of each USB socket, by its root-hub port name (e.g.
+        usb3-port6; either name of a USB 3 socket's pair). Overrides the
+        firmware's physical_location, which is often placeholder data; with
+        neither, the left. A name that matches nothing yet is kept for when
+        it appears.
       '';
     };
     monitors = lib.mkOption {
@@ -76,7 +79,7 @@ in
     xdg.configFile.${configPath}.source = configFile;
     systemd.user.services.cablegram = {
       Unit = {
-        Description = "USB-C plug cards at the screen edge";
+        Description = "USB plug cards at the screen edge";
         PartOf = [ "graphical-session.target" ];
         After = [ "graphical-session.target" ];
         # Puts the settings in the unit, so switching to a generation that
@@ -93,8 +96,8 @@ in
         ];
         Restart = "on-failure";
         # Waits out systemd's default start limit (5 starts in 10 s), so a
-        # session that starts before the Type-C ports exist still gets the
-        # popup once they do…
+        # session whose compositor isn't up yet still gets the popup once it
+        # is…
         RestartSec = "5s";
         # …except with cablegram's status 2: restarting can't help
         # (`Failure::CannotRun` in its main.rs).

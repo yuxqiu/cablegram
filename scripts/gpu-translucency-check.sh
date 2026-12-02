@@ -46,18 +46,27 @@ trap cleanup EXIT
 fail() { echo "FAIL: $*" >&2; exit 1; }
 attr() { mkdir -p "$1"; printf '%s\n' "$3" > "$1/$2"; }
 
-# One Type-C port and a USB root hub; the stick is plugged and unplugged.
-attr "$SYSFS/class/typec/port0" power_role "[sink]"
+# One Type-C port and a USB root hub with one port the user can plug into
+# (`usb2-port1`); the stick is plugged into it and unplugged, as
+# scripts/headless-e2e.sh builds devices.
+mkdir -p "$SYSFS/class/typec/port0"
 for f in idVendor:1d6b idProduct:0003 bDeviceClass:09 speed:10000; do
   attr "$SYSFS/bus/usb/devices/usb2" "${f%%:*}" "${f#*:}"
 done
+PORT=$SYSFS/bus/usb/devices/usb2/2-0:1.0/usb2-port1
+attr "$PORT" connect_type hotplug
 report() { printf '%s\n' "$2" > "$REPORTS/$1.tmp" && mv "$REPORTS/$1.tmp" "$REPORTS/$1.json"; }
 plug_stick() {
   attr "$SYSFS/class/typec/port0-partner" type ""
   local d=$SYSFS/bus/usb/devices/2-1
   attr "$d" idVendor 1234; attr "$d" idProduct 5678; attr "$d" bDeviceClass 00
   attr "$d" product "Backup Stick"; attr "$d" speed 480
+  attr "$d" removable unknown; attr "$d" authorized 1
   attr "$d/2-1:1.0" bInterfaceClass 08
+  # Last, as the kernel does once the drivers have probed: the device and
+  # its port link to each other.
+  ln -sfn "$PORT" "$d/port"
+  ln -sfn "$d" "$PORT/device"
   report port0 '{"state":"no_power_delivery","role":"source","mode":"default"}'
 }
 unplug_stick() {

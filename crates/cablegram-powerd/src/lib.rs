@@ -4,6 +4,7 @@
 //! is built from the firmware's answers. The UCSI transport is passed in.
 
 use cablegram_report::PortPower;
+use cablegram_report::kernel_text;
 use ucsi::{
     Command, Connector, ConnectorStatus, PdContract, PdoPage, PowerRole, Response, SourcePdos,
     Supply,
@@ -33,9 +34,16 @@ pub fn blocking_lockdown(lockdown: &str) -> Option<&str> {
     (active != "none").then_some(active)
 }
 
+/// An ACPI device's `status` attribute: its `_STA` value, printed
+/// `"%llu\n"` (`status_show`, drivers/acpi/device_sysfs.c).
+pub fn acpi_status(text: &str) -> Result<u64, String> {
+    kernel_text::value(text)
+        .and_then(kernel_text::decimal)
+        .ok_or_else(|| kernel_text::unexpected(text))
+}
+
 /// One ACPI child device of the UCSI device: its sysfs name, and its `_STA`
-/// value when it has one (the `status` attribute, printed in decimal;
-/// drivers/acpi/device_sysfs.c).
+/// value when it has one (`acpi_status`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AcpiChild<'a> {
     pub name: &'a str,
@@ -75,7 +83,9 @@ pub fn ucsi_connector_for_node<'a>(
         .into_iter()
         .filter(AcpiChild::is_present)
         .map(|AcpiChild { name, .. }| {
+            // `"%s:%02x"` (`acpi_device_set_name`, drivers/acpi/scan.c).
             name.strip_prefix("device:")
+                .and_then(kernel_text::lower_hex)
                 .and_then(|hex| u32::from_str_radix(hex, 16).ok())
                 .map(|number| (number, name))
                 .ok_or_else(|| {
@@ -184,6 +194,15 @@ mod tests {
     use ucsi::PdoOwner;
 
     #[test]
+    fn acpi_status_is_decimal_as_the_kernel_prints_it() {
+        assert_eq!(acpi_status("15\n"), Ok(15));
+        assert_eq!(acpi_status("0\n"), Ok(0));
+        for junk in ["15", "+15\n", " 15\n", "0xf\n", "\n"] {
+            assert!(acpi_status(junk).is_err(), "{junk:?}");
+        }
+    }
+
+    #[test]
     fn debugfs_mount_is_found_by_mount_point_and_type() {
         let mounted = "102 43 0:8 / /sys/kernel/debug rw,nosuid shared:26 - debugfs debugfs rw\n";
         assert!(debugfs_mounted_at(mounted, "/sys/kernel/debug"));
@@ -264,10 +283,10 @@ mod tests {
     }
 
     // Captured on the test laptop (docs/hardware-findings.md).
-    const STATUS_PD_SINK: &str = "0x0000000000000001438709c2402b0000";
-    const PDOS_1_TO_4: &str = "0x000641c20004b12c0002d12c2f81912c";
-    const PDOS_5_TO_7: &str = "0x00000000000000000000000000000000";
-    const STATUS_DISCONNECTED: &str = "0x00000000000000000000000000000000";
+    const STATUS_PD_SINK: &str = "0x0000000000000001438709c2402b0000\n";
+    const PDOS_1_TO_4: &str = "0x000641c20004b12c0002d12c2f81912c\n";
+    const PDOS_5_TO_7: &str = "0x00000000000000000000000000000000\n";
+    const STATUS_DISCONNECTED: &str = "0x00000000000000000000000000000000\n";
 
     /// A fake firmware that answers from a fixed table and records the
     /// commands it was sent.
@@ -343,11 +362,11 @@ mod tests {
         let rdo: u32 = (1 << 28) | (150 << 10) | 150;
         let first_word: u32 = (3 << 16) | (1 << 19) | (1 << 20);
         let status_text = format!(
-            "0x{:016x}{:016x}",
+            "0x{:016x}{:016x}\n",
             0,
             (u64::from(rdo) << 32) | u64::from(first_word)
         );
-        let local_5v_3a = "0x0000000000000000000000002f81912c";
+        let local_5v_3a = "0x0000000000000000000000002f81912c\n";
         let answers = [
             (status(), status_text.as_str()),
             (pdos(PdoOwner::Local, PdoPage::First), local_5v_3a),

@@ -9,9 +9,9 @@ const USB3: UsbCapability = UsbCapability::SuperSpeed;
 fn device(name: &str, kind: DeviceKind, link_mbps: u32) -> Device {
     let kind = match kind {
         DeviceKind::Usb {
-            class, capability, ..
+            access, capability, ..
         } => DeviceKind::Usb {
-            class,
+            access,
             capability,
             link_kbps: link_mbps * 1000,
         },
@@ -20,11 +20,25 @@ fn device(name: &str, kind: DeviceKind, link_mbps: u32) -> Device {
             DeviceKind::Usb4(link)
         }
     };
+    let attachment = match kind {
+        DeviceKind::Usb { .. } => at_root_hub_port(),
+        DeviceKind::Usb4(_) => {
+            Attachment::Root(crate::model::observation::RootPort::Usb4 { linked_port: None })
+        }
+    };
     Device {
         name: name.into(),
         kind,
-        attachment: Attachment::AtRoot { linked_port: None },
+        attachment,
     }
+}
+
+/// On a root-hub port of a USB socket, with no kernel link.
+fn at_root_hub_port() -> Attachment {
+    Attachment::Root(crate::model::observation::RootPort::RootHub {
+        linked_port: None,
+        socket: crate::model::observation::UsbSocket("usb2-port1".into()),
+    })
 }
 
 /// `device`, plugged into a hub.
@@ -64,8 +78,17 @@ fn hub(capability: UsbCapability) -> DeviceKind {
 }
 
 fn usb(class: UsbClass, capability: UsbCapability) -> DeviceKind {
+    usb_with(UsbAccess::Authorized(class), capability)
+}
+
+/// A device the kernel hasn't authorized; `hub` from its descriptor.
+fn blocked(hub: bool, capability: UsbCapability) -> DeviceKind {
+    usb_with(UsbAccess::Blocked { hub }, capability)
+}
+
+fn usb_with(access: UsbAccess, capability: UsbCapability) -> DeviceKind {
     DeviceKind::Usb {
-        class,
+        access,
         capability,
         // Set by `device`.
         link_kbps: 0,
@@ -130,10 +153,26 @@ fn text(c: &Card) -> (&str, Vec<&str>) {
     )
 }
 
-/// The port's card for a port with `devices` on it.
-fn port_card(devices: &[&Device], power: PowerReport<'_>, phase: Phase) -> Card {
+/// USB-PD may still start, for a while.
+fn negotiating() -> UsbPdPhase {
+    UsbPdPhase::Negotiating {
+        until: std::time::Instant::now() + std::time::Duration::from_secs(5),
+    }
+}
+
+/// The port's card for a port with `devices` on it, `None` while it waits
+/// for USB-PD.
+fn try_port_card(devices: &[&Device], power: PowerReport<'_>, phase: UsbPdPhase) -> Option<Card> {
     let ids = ids(devices);
-    super::port_card(&with_ids(&ids, devices), power, phase)
+    match super::port_card(&with_ids(&ids, devices), power, phase) {
+        OwnCard::Shows(card) => Some(card),
+        OwnCard::AwaitsUsbPd { .. } => None,
+    }
+}
+
+/// The port's card for a port with `devices` on it, which must have one.
+fn port_card(devices: &[&Device], power: PowerReport<'_>, phase: UsbPdPhase) -> Card {
+    try_port_card(devices, power, phase).expect("a card")
 }
 
 /// Made-up ids for `devices`, in order.
@@ -156,7 +195,7 @@ fn usb4_display_that_charges() {
     let c = port_card(
         &[&display, &hub],
         PowerReport::Known(&contract(PowerRole::Sink, 20_000, 4_500)),
-        Phase::Settled,
+        UsbPdPhase::UsbPdOver,
     );
     assert_eq!(
         text(&c),
@@ -171,10 +210,10 @@ fn usb4_display_that_charges() {
 #[test]
 fn thunderbolt_link_is_named_and_unknown_protocol_shows_lanes_only() {
     let tbt = device("Dock", usb4(Some(Usb4Protocol::Thunderbolt), 2), 40_000);
-    let c = port_card(&[&tbt], PowerReport::Missing, Phase::Settled);
+    let c = port_card(&[&tbt], PowerReport::Missing, UsbPdPhase::UsbPdOver);
     assert_eq!(c.lines, ["Dock · Thunderbolt · 2 × 20 Gb/s"]);
     let unknown = device("Dock", usb4(None, 1), 20_000);
-    let c = port_card(&[&unknown], PowerReport::Missing, Phase::Settled);
+    let c = port_card(&[&unknown], PowerReport::Missing, UsbPdPhase::UsbPdOver);
     assert_eq!(c.lines, ["Dock · 1 × 20 Gb/s"]);
 }
 
@@ -185,7 +224,7 @@ fn long_lines_break_between_facts() {
         usb4(Some(Usb4Protocol::Thunderbolt), 2),
         40_000,
     );
-    let c = port_card(&[&dock], PowerReport::Missing, Phase::Settled);
+    let c = port_card(&[&dock], PowerReport::Missing, UsbPdPhase::UsbPdOver);
     assert_eq!(
         c.lines,
         [
@@ -195,7 +234,7 @@ fn long_lines_break_between_facts() {
     );
     let name = "An Unusually Long Device Name Over Forty-Four Characters";
     let drive = device(name, storage(USB3), 480);
-    let c = port_card(&[&drive], PowerReport::Missing, Phase::Settled);
+    let c = port_card(&[&drive], PowerReport::Missing, UsbPdPhase::UsbPdOver);
     assert_eq!(c.lines, [name, "USB 3 drive on a USB 2.0 link"]);
 }
 
@@ -225,7 +264,7 @@ fn numbers_round_to_a_tenth_and_drop_a_zero_tenth() {
 #[test]
 fn fast_drive_shows_its_name() {
     let drive = device("Pocket SSD", storage(USB3), 10_000);
-    let c = port_card(&[&drive], PowerReport::Missing, Phase::Settled);
+    let c = port_card(&[&drive], PowerReport::Missing, UsbPdPhase::UsbPdOver);
     assert_eq!(text(&c), ("10 Gb/s", vec!["Pocket SSD"]));
     assert_eq!(c.tone, Tone::Good);
 }
@@ -233,7 +272,7 @@ fn fast_drive_shows_its_name() {
 #[test]
 fn slow_usb2_drive_names_its_usb_version() {
     let drive = device("Backup Stick", storage(USB2), 480);
-    let c = port_card(&[&drive], PowerReport::Missing, Phase::Settled);
+    let c = port_card(&[&drive], PowerReport::Missing, UsbPdPhase::UsbPdOver);
     assert_eq!(text(&c), ("480 Mb/s", vec!["Backup Stick · USB 2.0"]));
     assert_eq!(c.tone, Tone::Warning);
 }
@@ -241,14 +280,14 @@ fn slow_usb2_drive_names_its_usb_version() {
 #[test]
 fn full_speed_drive_is_usb_1_1() {
     let drive = device("Old Stick", storage(USB2), 12);
-    let c = port_card(&[&drive], PowerReport::Missing, Phase::Settled);
+    let c = port_card(&[&drive], PowerReport::Missing, UsbPdPhase::UsbPdOver);
     assert_eq!(text(&c), ("12 Mb/s", vec!["Old Stick · USB 1.1"]));
 }
 
 #[test]
 fn usb3_drive_on_a_usb2_link_is_held_back() {
     let drive = device("Pocket SSD", storage(USB3), 480);
-    let c = port_card(&[&drive], PowerReport::Missing, Phase::Settled);
+    let c = port_card(&[&drive], PowerReport::Missing, UsbPdPhase::UsbPdOver);
     assert_eq!(
         text(&c),
         (
@@ -262,7 +301,7 @@ fn usb3_drive_on_a_usb2_link_is_held_back() {
 #[test]
 fn usb3_device_on_a_usb2_link_is_held_back_but_a_slow_usb2_one_is_fine() {
     let lan = device("2.5G LAN", other(USB3), 480);
-    let c = port_card(&[&lan], PowerReport::Missing, Phase::Settled);
+    let c = port_card(&[&lan], PowerReport::Missing, UsbPdPhase::UsbPdOver);
     assert_eq!(
         text(&c),
         (
@@ -272,8 +311,21 @@ fn usb3_device_on_a_usb2_link_is_held_back_but_a_slow_usb2_one_is_fine() {
     );
     assert_eq!(c.tone, Tone::Warning);
     let mouse = device("Mouse", other(USB2), 12);
-    let c = port_card(&[&mouse], PowerReport::Missing, Phase::Settled);
+    let c = port_card(&[&mouse], PowerReport::Missing, UsbPdPhase::UsbPdOver);
     assert_eq!((text(&c), c.tone), (("12 Mb/s", vec!["Mouse"]), Tone::Good));
+}
+
+/// A device the kernel hasn't authorized (usbguard) says so, whatever its
+/// link: it can't be used until the user allows it.
+#[test]
+fn a_blocked_device_says_it_is_not_authorized() {
+    let hub = device("USB2.1 Hub", blocked(true, USB3), 480);
+    let c = port_card(&[&hub], PowerReport::Missing, UsbPdPhase::UsbPdOver);
+    assert_eq!(
+        text(&c),
+        ("480 Mb/s", vec!["USB2.1 Hub · blocked (not authorized)"])
+    );
+    assert_eq!(c.tone, Tone::Warning);
 }
 
 /// The cards a settled port with `devices` on it shows, in order: the
@@ -281,7 +333,11 @@ fn usb3_device_on_a_usb2_link_is_held_back_but_a_slow_usb2_one_is_fine() {
 fn cards(devices: &[&Device], power: PowerReport<'_>) -> Vec<Card> {
     let ids = ids(devices);
     let devices = with_ids(&ids, devices);
-    std::iter::once(super::port_card(&devices, power, Phase::Settled))
+    let own = match super::port_card(&devices, power, UsbPdPhase::UsbPdOver) {
+        OwnCard::Shows(card) => card,
+        OwnCard::AwaitsUsbPd { .. } => panic!("a settled port's card awaits nothing"),
+    };
+    std::iter::once(own)
         .chain(device_cards(&devices).into_values())
         .collect()
 }
@@ -385,6 +441,56 @@ fn a_stick_in_a_monitors_usb_2_hub_gets_a_card() {
     );
 }
 
+/// A USB 3 hub is two devices, one per bus. With one half blocked, the
+/// card is the working half's; with both, one card says it is blocked.
+#[test]
+fn a_usb_3_hub_with_a_blocked_half_is_one_card() {
+    let usb3_half = device("Monitor Hub", hub(USB3), 10_000);
+    let usb2_half = device("USB2.1 Hub", blocked(true, USB3), 480);
+    assert_eq!(
+        shown(&[&usb3_half, &usb2_half]),
+        texts(&[("10 Gb/s", &["Monitor Hub"])])
+    );
+    // The working half, whichever bus it is on.
+    let blocked_usb3_half = device("Monitor Hub", blocked(true, USB3), 10_000);
+    let working_usb2_half = device("USB2.1 Hub", hub(USB3), 480);
+    assert_eq!(
+        shown(&[&blocked_usb3_half, &working_usb2_half]),
+        texts(&[("480 Mb/s", &["USB2.1 Hub · USB 3 hub on a USB 2.0 link"])])
+    );
+    let both_blocked = device("Monitor Hub", blocked(true, USB3), 10_000);
+    assert_eq!(
+        shown(&[&both_blocked, &usb2_half]),
+        texts(&[("10 Gb/s", &["Monitor Hub · blocked (not authorized)"])])
+    );
+}
+
+#[test]
+fn a_blocked_device_behind_a_hub_gets_a_card() {
+    let hub = device("Monitor Hub", hub(USB2), 480);
+    let stick = behind_hub(device("Backup Stick", blocked(false, USB2), 480));
+    assert_eq!(
+        shown(&[&hub, &stick]),
+        texts(&[
+            ("480 Mb/s", &["Monitor Hub"]),
+            ("480 Mb/s", &["Backup Stick · blocked (not authorized)"]),
+        ])
+    );
+}
+
+/// A part built into a dock or monitor that the system keeps blocked, such
+/// as a monitor's Ethernet adapter under usbguard, isn't something the user
+/// plugged in: no card, on every plug of the monitor.
+#[test]
+fn a_blocked_part_built_into_a_dock_gets_no_card() {
+    let hub = device("Monitor Hub", hub(USB3), 10_000);
+    let lan = built_in(device("2.5G LAN", blocked(false, USB3), 5_000));
+    assert_eq!(
+        shown(&[&hub, &lan]),
+        texts(&[("10 Gb/s", &["Monitor Hub"])])
+    );
+}
+
 #[test]
 fn a_built_in_card_reader_with_a_card_in_it_gets_a_card() {
     let dock = device("Dock", hub(USB3), 10_000);
@@ -457,7 +563,7 @@ fn a_device_card_shows_its_own_link_and_never_the_ports_power() {
 #[test]
 fn a_hub_held_back_at_the_port_says_so() {
     let dock = device("Dock", hub(USB3), 480);
-    let c = port_card(&[&dock], PowerReport::Missing, Phase::Settled);
+    let c = port_card(&[&dock], PowerReport::Missing, UsbPdPhase::UsbPdOver);
     assert_eq!(
         (text(&c), c.tone),
         (
@@ -472,7 +578,12 @@ fn usb4_link_beats_the_usb_devices_tunnelled_through_it() {
     let display = device("Display 27", usb4(Some(Usb4Protocol::Usb4), 2), 40_000);
     let hub = device("Display Hub", hub(USB3), 10_000);
     assert_eq!(
-        port_card(&[&hub, &display], PowerReport::Missing, Phase::Settled).headline,
+        port_card(
+            &[&hub, &display],
+            PowerReport::Missing,
+            UsbPdPhase::UsbPdOver
+        )
+        .headline,
         "40 Gb/s"
     );
 }
@@ -481,7 +592,7 @@ fn usb4_link_beats_the_usb_devices_tunnelled_through_it() {
 fn fastest_root_port_device_is_the_headline() {
     let mouse = device("Mouse", other(USB2), 12);
     let lan = device("2.5G LAN", other(USB3), 5_000);
-    let c = port_card(&[&mouse, &lan], PowerReport::Missing, Phase::Settled);
+    let c = port_card(&[&mouse, &lan], PowerReport::Missing, UsbPdPhase::UsbPdOver);
     assert_eq!(text(&c), ("5 Gb/s", vec!["2.5G LAN"]));
 }
 
@@ -490,14 +601,14 @@ fn low_speed_device_shows_its_fraction() {
     let keyboard = Device {
         name: "Keyboard".into(),
         kind: DeviceKind::Usb {
-            class: UsbClass::Other,
+            access: UsbAccess::Authorized(UsbClass::Other),
             capability: USB2,
             link_kbps: 1_500,
         },
-        attachment: Attachment::AtRoot { linked_port: None },
+        attachment: at_root_hub_port(),
     };
     assert_eq!(
-        port_card(&[&keyboard], PowerReport::Missing, Phase::Settled).headline,
+        port_card(&[&keyboard], PowerReport::Missing, UsbPdPhase::UsbPdOver).headline,
         "1.5 Mb/s"
     );
 }
@@ -506,10 +617,10 @@ fn low_speed_device_shows_its_fraction() {
 fn charger_that_offers_more_than_the_contract_says_so() {
     let pdos = vec![fixed(5_000, 3_000), fixed(20_000, 5_000)];
     let report = contract_from(PowerRole::Sink, 20_000, 3_000, pdos);
-    let c = port_card(&[], PowerReport::Known(&report), Phase::Settled);
+    let c = port_card(&[], PowerReport::Known(&report), UsbPdPhase::UsbPdOver);
     assert_eq!(text(&c), ("60 W", vec!["USB-PD charger, up to 100 W"]));
     let dock = device("Dock", other(USB3), 10_000);
-    let c = port_card(&[&dock], PowerReport::Known(&report), Phase::Settled);
+    let c = port_card(&[&dock], PowerReport::Known(&report), UsbPdPhase::UsbPdOver);
     assert_eq!(
         text(&c),
         (
@@ -523,16 +634,16 @@ fn charger_that_offers_more_than_the_contract_says_so() {
 fn charger_at_its_best_offer_shows_no_headroom() {
     let pdos = vec![fixed(5_000, 3_000), fixed(20_000, 4_500)];
     let report = contract_from(PowerRole::Sink, 20_000, 4_500, pdos);
-    let c = port_card(&[], PowerReport::Known(&report), Phase::Settled);
+    let c = port_card(&[], PowerReport::Known(&report), UsbPdPhase::UsbPdOver);
     assert_eq!(text(&c), ("90 W", vec!["USB-PD charger"]));
 }
 
 #[test]
-fn pd_contract_is_believed_while_detecting() {
+fn pd_contract_is_believed_while_negotiating() {
     let c = port_card(
         &[],
         PowerReport::Known(&contract(PowerRole::Sink, 20_000, 3_250)),
-        Phase::Detecting,
+        negotiating(),
     );
     assert_eq!(text(&c), ("65 W", vec!["USB-PD charger"]));
 }
@@ -541,7 +652,7 @@ fn pd_contract_is_believed_while_detecting() {
 fn powering_a_phone_over_pd_shows_no_headroom_of_our_own() {
     let pdos = vec![fixed(5_000, 3_000), fixed(20_000, 3_250)];
     let report = contract_from(PowerRole::Source, 5_000, 1_500, pdos);
-    let c = port_card(&[], PowerReport::Known(&report), Phase::Settled);
+    let c = port_card(&[], PowerReport::Known(&report), UsbPdPhase::UsbPdOver);
     assert_eq!(text(&c), ("7.5 W", vec!["Powering the device"]));
 }
 
@@ -549,10 +660,10 @@ fn powering_a_phone_over_pd_shows_no_headroom_of_our_own() {
 fn five_volt_level_waits_until_settled() {
     let report = no_pd(PowerRole::Sink, NonPdMode::TypeC3_0A);
     assert_eq!(
-        port_card(&[], PowerReport::Known(&report), Phase::Detecting).headline,
-        "Detecting …"
+        try_port_card(&[], PowerReport::Known(&report), negotiating()),
+        None
     );
-    let settled = port_card(&[], PowerReport::Known(&report), Phase::Settled);
+    let settled = port_card(&[], PowerReport::Known(&report), UsbPdPhase::UsbPdOver);
     assert_eq!(text(&settled), ("15 W", vec!["Slow charger, no USB-PD"]));
     assert_eq!(settled.tone, Tone::Warning);
 }
@@ -562,30 +673,47 @@ fn default_usb_power_has_no_wattage() {
     let c = port_card(
         &[],
         PowerReport::Known(&no_pd(PowerRole::Sink, NonPdMode::Default)),
-        Phase::Settled,
+        UsbPdPhase::UsbPdOver,
     );
     assert_eq!(c.headline, "5 V");
 }
 
 #[test]
-fn nothing_known_says_detecting_then_no_data() {
-    let detecting = port_card(&[], PowerReport::Missing, Phase::Detecting);
-    assert_eq!(text(&detecting), ("Detecting …", vec![]));
-    let settled = port_card(&[], PowerReport::Missing, Phase::Settled);
-    assert_eq!(text(&settled), ("No data", vec!["No data device detected"]));
+fn nothing_known_says_no_data() {
+    for phase in [negotiating(), UsbPdPhase::UsbPdOver] {
+        let c = port_card(&[], PowerReport::Missing, phase);
+        assert_eq!(text(&c), ("No data", vec!["No data device detected"]));
+    }
 }
 
 #[test]
-fn missing_helper_is_named_once_settled() {
-    assert_eq!(
-        port_card(&[], PowerReport::HelperNotRunning, Phase::Detecting).headline,
-        "Detecting …"
-    );
-    let c = port_card(&[], PowerReport::HelperNotRunning, Phase::Settled);
-    assert_eq!(
-        text(&c),
-        ("No data", vec!["Power data needs cablegram-powerd"])
-    );
+fn missing_helper_is_named_at_once() {
+    for phase in [negotiating(), UsbPdPhase::UsbPdOver] {
+        let c = port_card(&[], PowerReport::HelperNotRunning, phase);
+        assert_eq!(
+            text(&c),
+            ("No data", vec!["Power data needs cablegram-powerd"])
+        );
+    }
+}
+
+#[test]
+fn a_data_device_waits_for_usb_pd_only_when_this_machine_draws_power() {
+    let drive = device("SSD", storage(USB3), 10_000);
+    // This machine powers the drive: its card shows no power, USB-PD or not.
+    let powered = no_pd(PowerRole::Source, NonPdMode::Default);
+    let c = port_card(&[&drive], PowerReport::Known(&powered), negotiating());
+    assert_eq!(text(&c), ("10 Gb/s", vec!["SSD"]));
+    // This machine draws 5 V from it at a known level, which USB-PD may
+    // still raise.
+    let charging = no_pd(PowerRole::Sink, NonPdMode::TypeC3_0A);
+    let power = PowerReport::Known(&charging);
+    assert_eq!(try_port_card(&[&drive], power, negotiating()), None);
+    // At USB's default level too, though the card would draw no power line
+    // for it: USB-PD may still add one.
+    let default = no_pd(PowerRole::Sink, NonPdMode::Default);
+    let power = PowerReport::Known(&default);
+    assert_eq!(try_port_card(&[&drive], power, negotiating()), None);
 }
 
 #[test]
@@ -597,7 +725,7 @@ fn disconnected_or_failed_report_shows_no_data() {
         },
     ] {
         assert_eq!(
-            port_card(&[], PowerReport::Known(&power), Phase::Settled).headline,
+            port_card(&[], PowerReport::Known(&power), UsbPdPhase::UsbPdOver).headline,
             "No data"
         );
     }

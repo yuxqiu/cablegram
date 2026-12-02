@@ -69,19 +69,43 @@ fail() { echo "FAIL: $*" >&2; echo "screenshots: $OUT" >&2; exit 1; }
 attr() { mkdir -p "$1"; printf '%s\n' "$3" > "$1/$2"; }
 
 # --- fixture: two Type-C ports, one USB root hub, a USB4 host router -------
-for p in port0 port1; do attr "$SYSFS/class/typec/$p" power_role "[sink]"; done
+mkdir -p "$SYSFS/class/typec/port0" "$SYSFS/class/typec/port1"
 attr "$SYSFS/class/typec/port1/physical_location" horizontal_position left
 attr "$SYSFS/class/typec/port0/physical_location" horizontal_position center
 for f in idVendor:1d6b idProduct:0003 bDeviceClass:09 speed:10000; do
   attr "$SYSFS/bus/usb/devices/usb2" "${f%%:*}" "${f#*:}"
 done
-attr "$SYSFS/bus/thunderbolt/devices/0-0" generation 4
+mkdir -p "$SYSFS/bus/thunderbolt/devices/0-0"
 
 usb_device() { # bus_port product device_class interface_class speed
   local d=$SYSFS/bus/usb/devices/$1
   attr "$d" idVendor 1234; attr "$d" idProduct 5678
   attr "$d" bDeviceClass "$3"; attr "$d" product "$2"; attr "$d" speed "$5"
+  attr "$d" removable unknown; attr "$d" authorized 1
   attr "$d/$1:1.0" bInterfaceClass "$4"
+  # A USB 3 device has a BOS (USB 3.2 §9.6.2): a USB 2.0 extension and a
+  # SuperSpeed capability listing Full, High and Gen 1 speeds, as in
+  # crates/cablegram/tests/common/mod.rs.
+  if (( $5 >= 5000 )); then
+    printf '\x05\x0f\x16\x00\x02\x07\x10\x02\x02\x00\x00\x00\x0a\x10\x03\x00\x0e\x00\x01\x0a\xff\x07' \
+      > "$d/bos_descriptors"
+  fi
+  # Last, as the kernel does once its drivers have probed, a device and the
+  # hub port it hangs from link to each other. On a root hub that port is
+  # one the user can plug into unless a step wired it already; behind a hub
+  # it is <hub>:1.0/<hub>-portN.
+  local port
+  if [[ $1 != *.* ]]; then
+    local bus=${1%%-*} n=${1#*-}
+    port=$SYSFS/bus/usb/devices/usb$bus/$bus-0:1.0/usb$bus-port$n
+    [[ -e $port/connect_type ]] || attr "$port" connect_type hotplug
+  else
+    local hub=${1%.*}
+    port=$SYSFS/bus/usb/devices/$hub/$hub:1.0/$hub-port${1##*.}
+    mkdir -p "$port"
+  fi
+  ln -sfn "$port" "$d/port"
+  ln -sfn "$d" "$port/device"
 }
 report() { printf '%s\n' "$2" > "$REPORTS/$1.tmp" && mv "$REPORTS/$1.tmp" "$REPORTS/$1.json"; }
 
@@ -151,18 +175,24 @@ expect_none() { # shot side [idle shot]
 #   changes), then slides in over 300 ms (crates/cablegram/src/model/stack.rs
 #   SLIDE_IN). SETTLE_FRAME adds 50 ms, three frames of the headless
 #   output's 60 Hz, for the last frame to reach the screenshot.
+# - A plug shows no card until the port's reading has been the same for
+#   2 s (crates/cablegram/src/model/tracker.rs QUIET); the fixtures' reports
+#   don't make it wait for USB-PD.
 # - It hides 4 s after it was shown (crates/cablegram/src/model/tracker.rs
 #   VISIBLE_FOR), then slides out over 300 ms (model/stack.rs SLIDE_OUT);
-#   its slot then closes over 150 ms (model/stack.rs CLOSE_UP). The
-#   port's card follows new data for 8 s after the plug (model/inventory.rs UPDATE_WINDOW). The
+#   its slot then closes over 150 ms (model/stack.rs CLOSE_UP). A
+#   receptacle's own card follows new data for 8 s after the plug
+#   (model/inventory.rs UPDATE_WINDOW). The
 #   gap above a card is 8 px (view/mod.rs CARD_GAP).
 # - A device first read up to 1 s before a plug counts as that plug's
 #   (model/inventory.rs PLUG_LOOKBACK), so plugs meant as separate are that far
 #   apart.
 # - Waits for the popup's log poll every 10 ms (well under the 300 ms
 #   slide, so the halfway-in check samples early enough), up to WAIT_LIMIT: a bound
-#   for a refresh (100 ms debounce plus a sysfs read), not a timing claim.
+#   for the 2 s quiet time plus a refresh (100 ms `READ_AFTER` plus a sysfs
+#   read), not a timing claim.
 SLIDE_IN=0.3
+QUIET=2
 SETTLE_FRAME=0.05
 VISIBLE_FOR=4
 UPDATE_WINDOW=8
@@ -218,7 +248,6 @@ wait_exit() {
 
 plug_display() { # on port1
   attr "$SYSFS/class/typec/port1-partner" type ""
-  attr "$SYSFS/bus/thunderbolt/devices/0-1" generation 4
   attr "$SYSFS/bus/thunderbolt/devices/0-1" device_name "Display 27"
   attr "$SYSFS/bus/thunderbolt/devices/0-1" vendor_name Acme
   attr "$SYSFS/bus/thunderbolt/devices/0-1" rx_speed "20.0 Gb/s"
@@ -242,6 +271,8 @@ unplug_stick() {
   report port0 '{"state":"disconnected"}'
 }
 disk() { # bus_port sectors: a block device under the device's first interface
+  attr "$SYSFS/bus/usb/devices/$1/$1:1.0/host0/target0:0:0" uevent DEVTYPE=scsi_target
+  mkdir -p "$SYSFS/bus/usb/devices/$1/$1:1.0/host0/target0:0:0/power"
   attr "$SYSFS/bus/usb/devices/$1/$1:1.0/host0/target0:0:0/0:0:0:0/block/sda" size "$2"
 }
 plug_hub() { # on port0: two drives, an empty card reader and a keyboard behind it
@@ -261,13 +292,13 @@ unplug_hub() {
   report port0 '{"state":"disconnected"}'
 }
 
-# 0. port1 takes the firmware's "left"; port0's firmware says "center", so
-#    without an override the popup must refuse to start and say what to set.
+# 0. port1 takes the firmware's "left"; port0's firmware says "center", and
+#    nothing sets a side for it: it takes the default, so the popup starts.
 start_popup
-wait_exit "no side for port0"
-(( EXIT_STATUS == 2 )) || fail "no side for port0: expected exit status 2 (can't run), got $EXIT_STATUS"
-grep -q -- "--side port0=left" "$WORK/popup.log" || fail "startup error doesn't name the fix: $(cat "$WORK/popup.log")"
-echo "ok: refuses to start without a side for port0"
+wait_for_log "cablegram: ready" >/dev/null
+alive
+stop_popup
+echo "ok: starts when port0 has no usable side"
 
 #    A config file it can't use stops it with status 2 as well, naming the
 #    file and the line at fault: a bad value in the default file, and a
@@ -401,8 +432,14 @@ unplug_display
 #    only part of the card is drawn, and it comes in sideways from the
 #    edge: narrower than the whole card. (Its slot opens at the same time,
 #    so it is shorter too; a card that only rose out of its slot would be
-#    as wide as the whole card.)
+#    as wide as the whole card.) Before the port's reading settles, nothing
+#    shows: 1 s after the plug is half the quiet time.
 plug_stick
+plugged_at=$(now)
+sleep_until "$(echo "$plugged_at + $QUIET / 2" | bc -l)"
+grim "$OUT/stick-settling.png"
+expect_none stick-settling right
+grep -qF "port0:" "$WORK/popup.log" && fail "stick-settling: a card before the reading settled: $(grep -F "port0:" "$WORK/popup.log")"
 shot_card stick "port0: 480 Mb/s | Backup Stick · USB 2.0" stick-sliding
 expect_card stick right
 expect_none stick left
@@ -481,16 +518,16 @@ stop_popup
 # 6. A card shown after another on the same edge has left sits at the
 #    bottom edge, as a lone card does: the card that left leaves no gap.
 #    port0's card goes above port1's in the column, so a gap would lift it.
-#    The stick is plugged as soon as the display's card has slid out, while
-#    the edge's surface may still be closing: the case where a stale slot or
-#    surface could show.
+#    The stick is plugged so that its card shows as soon as the display's
+#    has slid out (its quiet time earlier), while the edge's surface may
+#    still be closing: the case where a stale slot or surface could show.
 unplug_stick
 start_popup --side port0=left
 wait_for_log "cablegram: ready" >/dev/null
 plug_display
 shot_card display-again "port1: 40 Gb/s"
 display_at=$LAST_SHOWN_AT
-sleep_until "$(echo "$display_at + $VISIBLE_FOR + $SLIDE_OUT + $SETTLE_FRAME" | bc -l)"
+sleep_until "$(echo "$display_at + $VISIBLE_FOR + $SLIDE_OUT + $SETTLE_FRAME - $QUIET" | bc -l)"
 plug_stick
 shot_card after-leave "port0: 480 Mb/s"
 (( $(echo "$LAST_SHOWN_AT < $display_at + $VISIBLE_FOR + $SLIDE_OUT + $SLIDE_IN" | bc -l) )) ||
@@ -561,11 +598,11 @@ stop_popup
 # 8. A hub that was plugged in before the popup started gets no cards, nor
 #    do the drives already in it, but a stick plugged into it later does: the
 #    popup keeps track of what was there at startup. The kernel links the
-#    hub's root-hub port to port0 (its `connector` link), the only evidence
-#    of which port a device present at startup came through.
+#    hub's root-hub port to port0 (its `connector` link), so its cards are
+#    port0's; without the link they would be its USB socket's.
 plug_hub
-mkdir -p "$SYSFS/bus/usb/devices/2-2/port"
-ln -s "$SYSFS/class/typec/port0" "$SYSFS/bus/usb/devices/2-2/port/connector"
+hub_port=$SYSFS/bus/usb/devices/usb2/2-0:1.0/usb2-port2
+ln -s "$SYSFS/class/typec/port0" "$hub_port/connector"
 start_popup --side port0=right
 wait_for_log "cablegram: ready" >/dev/null
 usb_device 2-2.5 "Travel Stick" 00 08 480
@@ -573,15 +610,54 @@ disk 2-2.5 31277232
 report port0 '{"state":"no_power_delivery","role":"source","mode":"default"}'
 shot_card startup-hub "port0 2-2.5: 480 Mb/s | Travel Stick · USB 2.0"
 expect_card startup-hub right
-if grep -E "^port0(:| 2-2\.[1-4]:)" "$WORK/popup.log"; then
+if grep -E "^cablegram: port0(:| 2-2\.[1-4]:)" "$WORK/popup.log"; then
   fail "startup-hub: a card for what was plugged in at startup"
 fi
 echo "ok: a stick plugged into a hub that was there at startup gets a card, and nothing else does"
 unplug_hub
+rm "$hub_port/connector"
 alive
 stop_popup
 
-# 9. Blur. Sway has no ext-background-effect-v1, so asking for blur there
+# 9. A USB-A socket. A drive in it, with no Type-C plug, gets its own card,
+#    named after the socket. The socket is a USB 3 pair the kernel joins as
+#    peers: usb3-port6 on the USB 2 bus, which names it, and usb2-port7 on
+#    the USB 3 bus. The firmware says left; --side names the socket by its
+#    USB 3 half, so the card shows on the right. Taking the drive out takes
+#    the card away before its timer.
+for f in idVendor:1d6b idProduct:0002 bDeviceClass:09 speed:480; do
+  attr "$SYSFS/bus/usb/devices/usb3" "${f%%:*}" "${f#*:}"
+done
+usb2_half=$SYSFS/bus/usb/devices/usb3/3-0:1.0/usb3-port6
+usb3_half=$SYSFS/bus/usb/devices/usb2/2-0:1.0/usb2-port7
+attr "$usb2_half" connect_type hotplug
+attr "$usb3_half" connect_type hotplug
+attr "$usb2_half/physical_location" horizontal_position left
+ln -s "$usb3_half" "$usb2_half/peer"
+ln -s "$usb2_half" "$usb3_half/peer"
+start_popup --side port0=right --side usb2-port7=right
+wait_for_log "cablegram: ready" >/dev/null
+usb_device 2-7 "Socket Drive" 00 08 5000
+disk 2-7 1953525168
+# Nothing else changes in this step; rewriting a report makes the popup read.
+report port0 '{"state":"disconnected"}'
+shot_card socket "usb3-port6: 5 Gb/s | Socket Drive"
+expect_card socket right
+expect_none socket left
+rm -r "$SYSFS/bus/usb/devices/2-7"
+report port0 '{"state":"disconnected"}'
+removed_at=$(now)
+until grim "$OUT/socket-removed.png" && (( $(changed socket-removed right) == 0 )); do
+  (( $(echo "$(now) < $removed_at + $WAIT_LIMIT" | bc -l) )) || fail "socket-removed: card still on the right edge"
+  sleep 0.05
+done
+(( $(echo "$(now) < $LAST_SHOWN_AT + $VISIBLE_FOR" | bc -l) )) ||
+  fail "socket-removed: the card went only after its 4 s, as if on its timer"
+echo "ok: a drive in a USB-A socket gets a card on the socket's side, gone when it is taken out"
+alive
+stop_popup
+
+# 10. Blur. Sway has no ext-background-effect-v1, so asking for blur there
 #    must say why it can't and still draw the card.
 start_popup --side port0=left --blur
 wait_for_log "drawing the cards without blur: the compositor has no ext_background_effect_manager_v1" >/dev/null
@@ -638,7 +714,7 @@ kill "$NIRI_PID"
 wait "$NIRI_PID" 2>/dev/null || true
 NIRI_PID=
 
-# 10. Monitors. Every monitor shows the cards, including one plugged in while
+# 11. Monitors. Every monitor shows the cards, including one plugged in while
 #    the popup runs (the headless sway adds a second output on request);
 #    --monitor limits them to the named one. Each output is captured on its
 #    own (grim -o) against its own idle shot.
@@ -709,17 +785,21 @@ echo "ok: --monitor $third picks up that monitor when it is plugged in later"
 stop_popup
 unplug_stick
 
-# 11. A port that appears after startup has no side yet: the popup exits with
-#     status 1, so its service restarts it and placement runs again.
-start_popup --side port0=left
+# 12. A side set for a port that isn't there yet is kept: when port2
+#     appears after startup and a stick is plugged into it, its card shows on
+#     that side, and the popup keeps running.
+start_popup --side port0=left --side port2=right
 wait_for_log "cablegram: ready" >/dev/null
-attr "$SYSFS/class/typec/port2" data_role "[host]"
-attr "$SYSFS/class/typec/port2" power_role "[sink]"
-report port2 '{"state":"disconnected"}'   # a report change makes it read again
-wait_exit "late port"
-(( EXIT_STATUS == 1 )) || fail "late port: expected exit status 1, got $EXIT_STATUS"
-grep -q "port2 appeared after startup" "$WORK/popup.log" || fail "late port: no message in the log"
-echo "ok: exits with status 1 when port2 appears after startup"
+mkdir -p "$SYSFS/class/typec/port2"
+attr "$SYSFS/class/typec/port2-partner" type ""
+usb_device 2-9 "Late Stick" 00 08 480
+report port2 '{"state":"no_power_delivery","role":"source","mode":"default"}'
+shot_card late-port "port2: 480 Mb/s | Late Stick · USB 2.0"
+expect_card late-port right
+expect_none late-port left
+alive
+echo "ok: a port that appears after startup takes the side set for it"
+stop_popup
 
 if [[ -s "$WORK/popup.log" ]]; then echo "popup log:"; cat "$WORK/popup.log"; fi
 echo "PASS (screenshots: $OUT)"

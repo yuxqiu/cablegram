@@ -69,7 +69,7 @@ in
   };
   cablegram = workspaceCrate {
     pname = "cablegram";
-    description = "Layer-shell card at the screen edge showing USB-C link speed and charging power on plug";
+    description = "Layer-shell card at the screen edge showing USB link speed and USB-C charging power on plug";
     buildInputs = [
       pkgs.systemdLibs
       pkgs.libxkbcommon

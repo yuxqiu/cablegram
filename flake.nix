@@ -1,5 +1,5 @@
 {
-  description = "Show USB-C link speed and charging power at the screen edge when something is plugged in";
+  description = "Show USB link speed and USB-C charging power at the screen edge when something is plugged in";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
 

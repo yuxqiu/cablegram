@@ -2,15 +2,16 @@
 //! built-in defaults.
 //!
 //! A setting is a leaf of the config file: `report-dir`, `monitors`, each
-//! port under `sides`, `blur` and `opacity`. A setting the command line
-//! gives replaces the file's; one it doesn't give comes from the file, else
-//! from the default. So `--side port1=left` replaces only port1's side,
-//! while `--monitor` replaces the whole `monitors` list: a list has no keys
-//! to merge by, and adding to it would leave the command line no way to
-//! narrow it.
+//! Type-C port or USB socket under `sides`, `blur` and `opacity`. A setting
+//! the command line gives replaces the file's; one it doesn't give comes
+//! from the file, else from the default. So `--side port1=left` replaces
+//! only port1's side, while `--monitor` replaces the whole `monitors` list:
+//! a list has no keys to merge by, and adding to it would leave the command
+//! line no way to narrow it. A USB socket has two names, known only from a
+//! reading, so the sides of both layers are kept (`placement::SideChoices`)
+//! and the command line's wins by either name (`placement::resolve_sides`).
 
 use std::collections::BTreeMap;
-use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -18,8 +19,8 @@ use clap::Parser;
 use serde::Deserialize;
 
 use crate::model::backdrop::FillOpacity;
-use crate::model::observation::PortName;
-use crate::model::placement::{Monitors, Side};
+use crate::model::observation::ReceptacleName;
+use crate::model::placement::{Monitors, Side, SideChoices};
 
 /// Where the config file sits under the user's config directory
 /// (`$XDG_CONFIG_HOME`, else `~/.config`: XDG Base Directory Specification
@@ -35,10 +36,11 @@ pub struct Args {
     /// must exist.
     #[arg(long, value_name = "PATH")]
     config: Option<PathBuf>,
-    /// Screen edge for a port's card, e.g. `--side port1=left`. Overrides
-    /// the firmware's physical_location.
+    /// Screen edge for the cards of a Type-C port or USB socket, by its
+    /// sysfs name, e.g. `--side port1=left` or `--side usb3-port6=right`.
+    /// Overrides the firmware's physical_location.
     #[arg(long = "side", value_parser = parse_side)]
-    sides: Vec<(PortName, Side)>,
+    sides: Vec<(ReceptacleName, Side)>,
     /// Where cablegram-powerd writes its reports [default: /run/cablegram].
     #[arg(long)]
     report_dir: Option<PathBuf>,
@@ -60,11 +62,11 @@ pub struct Args {
     monitors: Vec<String>,
 }
 
-fn parse_side(arg: &str) -> Result<(PortName, Side), String> {
-    let (port, side) = arg
+fn parse_side(arg: &str) -> Result<(ReceptacleName, Side), String> {
+    let (name, side) = arg
         .split_once('=')
-        .ok_or("expected PORT=left or PORT=right")?;
-    Ok((PortName(port.to_string()), side.parse()?))
+        .ok_or("expected NAME=left or NAME=right, NAME a Type-C port or USB socket")?;
+    Ok((ReceptacleName(name.to_string()), side.parse()?))
 }
 
 /// The config file's settings; an empty or absent field is one it doesn't
@@ -73,7 +75,7 @@ fn parse_side(arg: &str) -> Result<(PortName, Side), String> {
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
 pub struct FileSettings {
     #[serde(default)]
-    sides: BTreeMap<PortName, Side>,
+    sides: BTreeMap<ReceptacleName, Side>,
     #[serde(default)]
     monitors: Vec<String>,
     #[serde(default)]
@@ -85,9 +87,10 @@ pub struct FileSettings {
 /// The settings the popup runs with.
 #[derive(Debug, PartialEq)]
 pub struct Settings {
-    /// The user's side for each port named; the rest take the firmware's
+    /// The user's side for each Type-C port or USB socket named; the rest
+    /// take the firmware's, else `placement::DEFAULT_SIDE`
     /// (`placement::resolve_sides`).
-    pub sides: BTreeMap<PortName, Side>,
+    pub sides: SideChoices,
     pub monitors: Monitors,
     pub blur: bool,
     /// The cards' fill; `None`: the backdrop's default (`Backdrop::fill`),
@@ -115,35 +118,22 @@ impl ConfigFile {
 }
 
 /// Why the settings can't be read.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum SettingsError {
     /// Neither `--config` nor a config directory to look in.
+    #[error(
+        "no config directory: no XDG_CONFIG_HOME, HOME or home in the user database; pass --config"
+    )]
     NoConfigDir,
-    Read {
-        path: PathBuf,
-        error: io::Error,
-    },
+    #[error("cannot read {}: {error}", path.display())]
+    Read { path: PathBuf, error: io::Error },
+    /// toml's message names the line, shows it, and says what is wrong
+    /// with its key or value.
+    #[error("{}: {error}", path.display())]
     Parse {
         path: PathBuf,
         error: toml::de::Error,
     },
-}
-
-impl fmt::Display for SettingsError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            SettingsError::NoConfigDir => write!(
-                f,
-                "no config directory: no XDG_CONFIG_HOME, HOME or home in the user database; pass --config"
-            ),
-            SettingsError::Read { path, error } => {
-                write!(f, "cannot read {}: {error}", path.display())
-            }
-            // toml's message names the line, shows it, and says what is
-            // wrong with its key or value.
-            SettingsError::Parse { path, error } => write!(f, "{}: {error}", path.display()),
-        }
-    }
 }
 
 impl Args {
@@ -180,8 +170,10 @@ pub fn parse_config(
 /// opacity's, which depends on the backdrop (`Backdrop::fill`);
 /// `--sysfs-root`, which only the command line has, keeps its clap default.
 pub fn resolve(args: Args, file: FileSettings) -> Settings {
-    let mut sides = file.sides;
-    sides.extend(args.sides);
+    let sides = SideChoices {
+        command_line: args.sides.into_iter().collect(),
+        config_file: file.sides,
+    };
     let monitors = match args.monitors.is_empty() {
         true => file.monitors,
         false => args.monitors,
@@ -249,8 +241,8 @@ mod tests {
         FillOpacity::try_from(value).unwrap()
     }
 
-    fn port(name: &str) -> PortName {
-        PortName(name.into())
+    fn port(name: &str) -> ReceptacleName {
+        ReceptacleName(name.into())
     }
 
     fn parse_error(toml: &str) -> String {
@@ -276,7 +268,7 @@ mod tests {
         assert_eq!(
             settings(&[], ""),
             Settings {
-                sides: BTreeMap::new(),
+                sides: SideChoices::default(),
                 monitors: Monitors::All,
                 blur: false,
                 opacity: None,
@@ -291,7 +283,13 @@ mod tests {
         assert_eq!(
             settings(&[], FULL_FILE),
             Settings {
-                sides: BTreeMap::from([(port("port0"), Side::Left), (port("port1"), Side::Right)]),
+                sides: SideChoices {
+                    command_line: BTreeMap::new(),
+                    config_file: BTreeMap::from([
+                        (port("port0"), Side::Left),
+                        (port("port1"), Side::Right),
+                    ]),
+                },
                 monitors: Monitors::Named(BTreeSet::from(["DP-1".into(), "DP-2".into()])),
                 blur: true,
                 opacity: Some(opacity(0.6)),
@@ -306,7 +304,13 @@ mod tests {
         assert_eq!(
             settings(&[], include_str!("../tests/home-manager-config.toml")),
             Settings {
-                sides: BTreeMap::from([(port("port0"), Side::Right), (port("port1"), Side::Left)]),
+                sides: SideChoices {
+                    command_line: BTreeMap::new(),
+                    config_file: BTreeMap::from([
+                        (port("port0"), Side::Right),
+                        (port("port1"), Side::Left),
+                    ]),
+                },
                 monitors: Monitors::Named(BTreeSet::from(["eDP-1".into()])),
                 blur: true,
                 opacity: Some(opacity(0.65)),
@@ -331,11 +335,12 @@ mod tests {
             ],
             FULL_FILE,
         );
-        // port0 isn't named, so it keeps the file's side.
+        // Both layers' sides are kept for `placement::resolve_sides`.
         assert_eq!(
-            resolved.sides,
-            BTreeMap::from([(port("port0"), Side::Left), (port("port1"), Side::Left)])
+            resolved.sides.command_line,
+            BTreeMap::from([(port("port1"), Side::Left)])
         );
+        assert_eq!(resolved.sides.config_file.len(), 2);
         // The list is replaced, not added to.
         assert_eq!(
             resolved.monitors,
