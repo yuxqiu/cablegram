@@ -1,6 +1,6 @@
 # Handoff
 
-Last updated: 2026-12-02 20:57 UTC
+Last updated: 2026-12-02 21:00 UTC
 
 ## Current state
 
@@ -30,9 +30,9 @@ Last updated: 2026-12-02 20:57 UTC
 
 ## Next actions
 
-1. User: run `nix flake check` on the commit "feat: settle cards before showing them, and add USB socket cards", then push it.
-2. User, on hardware: replug the USB4 monitor (nothing, then one card at about +4.6 s, no 4.5 W step); plug any USB device into each USB-A socket and note which `usbN-portM` the card names, then set the right-hand one with `services.cablegram.sides.<name> = "right"` (sides default to the firmware's, here `left`, else left); with the monitor plugged in at login, plug a USB 3 stick into its hub (a card named after the socket of the hub's USB 3 half, `usb2-port3` here; usbguard keeps the USB 2 half, `3-2` on `usb3-port2`, blocked, so a USB 2-only stick doesn't enumerate until it is allowed).
-3. User: publish v0.2.0. `Cargo.toml` says 0.2.0; wait for CI on the commit, then publish a GitHub release tagged `v0.2.0` with the notes drafted earlier. If a release job fails, fix it and rerun the workflow for the same tag (`workflow_dispatch`).
+1. User, on hardware: replug the USB4 monitor (nothing, then one card at about +4.6 s, no 4.5 W step); plug any USB device into each USB-A socket and note which `usbN-portM` the card names, then set the right-hand one with `services.cablegram.sides.<name> = "right"` (sides default to the firmware's, here `left`, else left); with the monitor plugged in at login, plug a USB 3 stick into its hub (a card named after the socket of the hub's USB 3 half, `usb2-port3` here; usbguard keeps the USB 2 half, `3-2` on `usb3-port2`, blocked, so a USB 2-only stick doesn't enumerate until it is allowed).
+2. Check the v0.3.0 release: its workflow builds the binaries for x86_64 and aarch64 and attaches them. If a job fails, fix it and rerun the workflow for the same tag (`workflow_dispatch`, input `v0.3.0`).
+3. Optionally confirm under the Home Manager unit that `journalctl --user -u cablegram -p warning` shows only warnings and errors (the journal priority prefix is unit-tested, not yet seen in a real journal).
 
 Later: check whether helper queries still fail with EIO (a report read on 2026-12-02 held a valid contract); run `cablegram-powerd --once` and check each port's report against its plug; enable the NixOS and Home Manager modules on a real boot; optionally confirm the port-mapping cause with kernel dynamic debug (`private/port-mapping-laptop.md`); plugs of a keyboard, a dock with an SSD and a card into a reader.
 
