@@ -412,7 +412,7 @@ checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 
 [[package]]
 name = "cablegram"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "cablegram-report",
  "clap",
@@ -438,7 +438,7 @@ dependencies = [
 
 [[package]]
 name = "cablegram-powerd"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "cablegram-report",
  "clap",
@@ -448,7 +448,7 @@ dependencies = [
 
 [[package]]
 name = "cablegram-report"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -3497,7 +3497,7 @@ dependencies = [
 
 [[package]]
 name = "ucsi"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
 ]

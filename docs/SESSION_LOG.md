@@ -196,3 +196,12 @@
 - New: `model/stack.rs` (slide-in, slide-out, 150 ms close-up, pure and tested), `view/` (`EdgeSurfaces`, `Slide`, `probe`, `startup`), `watch.rs` (udev and report-directory streams, tested), `Monitors::edges`, `Backdrop::choose`. Startup exits with status 2 without a GPU driver, a font or a watchable report directory. cablegram prefers the low-power GPU.
 - GTK removed from code, Cargo, Nix (closure 1005 MB / 286 paths to 100 MB / 32), the release workflow (now ubuntu-22.04 and -arm), README and RUNBOOK.
 - e2e adapted (renderer env, slide-out instead of fade) and extended to 51 checks; `scripts/gpu-translucency-check.sh` added and shown to fail on crates.io iced_wgpu 0.14.0. New tests and checks mutation-checked. Four review rounds.
+
+## 2026-12-02 00:27 UTC
+
+- The migration was committed (b2c40dc). After it, on main:
+  - API cleanup (user request: no helpers shaped for one caller): removed `Monitors::connected_but_none_chosen`, `Monitors::edges`, `Sides::unplaced`, `Source::first_reading` and `Backdrop::choose`; callers use `Monitors::includes`, `Sides::side`, `Source::observe` plus `Source::firmware_positions`, and one match on the probe's blur answer.
+  - Startup: `main.rs` opens the Wayland connection and maps wayland-client's `ConnectError`: no libwayland-client exits with status 2 and says what to install; no compositor stays status 1. Two new e2e checks (53 in all); README says to run a source build inside `nix develop` on NixOS.
+  - The e2e draws cards in Fira Sans from the dev shell (`CABLEGRAM_E2E_CARD_FONTS`) and checks it; `docs/cards.png` comes from that run (RUNBOOK, "README screenshot").
+- The helper fails every UCSI query with EIO on this laptop since 02:00; the kernel's own `GET_CONNECTOR_STATUS` fails too. Not diagnosed; HANDOFF next action 2.
+- Version set to 0.2.0 for the next release (uncommitted). 163 Cargo tests pass.
