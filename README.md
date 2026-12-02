@@ -43,13 +43,23 @@ some, list their connector names: `monitors = [ "eDP-1" ];`.
 
 `blur = true;` blurs what is behind the cards. `opacity` (0 to 1) sets how
 opaque the cards are, with or without blur; unset, it is 0.86, or 0.8 over a
-blur. Blur needs GTK 4.24 and a compositor that supports background blur for
-apps: niri 26.04, Hyprland 0.56 or KDE Plasma 6.7 and newer, not Sway. Where
-blur isn't possible, cablegram logs why and draws the usual cards.
+blur. Blur needs a compositor that supports background blur for apps
+(the ext-background-effect-v1 protocol): niri 26.04, Hyprland 0.56 or KDE
+Plasma 6.7 and newer, not Sway. Where blur isn't possible, cablegram logs why
+and draws the usual cards.
+
+The cards are drawn on the GPU (Vulkan, or OpenGL through EGL). On NixOS,
+`hardware.graphics.enable` provides the driver; with Home Manager on another
+distribution, enable `targets.genericLinux.gpu` so the Nix-built cablegram
+finds your system's driver. If there is no driver, or no font, cablegram
+refuses to start and says what to install. The cards use the font
+fontconfig picks for `sans-serif`, as `fc-match sans-serif` shows it.
 
 ## Build from source
 
-You need Rust 1.89 or newer, `pkg-config`, libudev, GTK 4 and gtk4-layer-shell.
+You need Rust 1.89 or newer, `pkg-config`, and the development files of
+libudev, libxkbcommon, fontconfig and Wayland (on Debian and Ubuntu:
+`libudev-dev libxkbcommon-dev libfontconfig1-dev libwayland-dev`).
 
 ```sh
 cargo build --release
@@ -57,9 +67,14 @@ sudo ./target/release/cablegram-powerd &    # optional: charging power
 ./target/release/cablegram --side port0=left --side port1=right   # also: --blur, --opacity, --monitor
 ```
 
+On NixOS, run the binary inside `nix develop`, or use `nix run
+.#cablegram`: cablegram loads libwayland-client and the GPU libraries when it
+starts, and NixOS keeps them out of the usual library paths.
+
 Prebuilt binaries for x86_64 and aarch64 are attached to each GitHub
-release. They need GTK 4.12 or newer and gtk4-layer-shell installed (Ubuntu
-packages it from 24.10).
+release. They need glibc 2.35 or newer (Ubuntu 22.04, Debian 12 and later),
+libwayland, libxkbcommon, libudev, fontconfig with at least one font, and a
+Vulkan or OpenGL (EGL) driver: Mesa or your GPU vendor's.
 
 ## Configuration
 

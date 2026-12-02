@@ -42,11 +42,12 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # 24.04: cablegram needs GTK 4.12 or newer, and 22.04 ships 4.6.
+          # The oldest runner image, so the binaries need only glibc 2.35
+          # and run on as many distributions as possible.
           - arch: x86_64
-            runner: ubuntu-24.04
+            runner: ubuntu-22.04
           - arch: aarch64
-            runner: ubuntu-24.04-arm
+            runner: ubuntu-22.04-arm
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     permissions:
@@ -56,16 +57,7 @@ jobs:
         with:
           ref: ${{ env.TAG }}
       - name: Install build dependencies
-        run: sudo apt-get update && sudo apt-get install --yes --no-install-recommends pkg-config libudev-dev libgtk-4-dev libwayland-dev wayland-protocols meson ninja-build
-      # Ubuntu packages gtk4-layer-shell only from 24.10 on (Launchpad
-      # publishing history), so it is built here. v1.3.0 is the version
-      # nixpkgs ships.
-      - name: Build gtk4-layer-shell
-        run: |
-          git clone --depth 1 --branch v1.3.0 https://github.com/wmww/gtk4-layer-shell "$RUNNER_TEMP/gtk4-layer-shell"
-          meson setup "$RUNNER_TEMP/gtk4-layer-shell/build" "$RUNNER_TEMP/gtk4-layer-shell" --prefix=/usr \
-            -Dintrospection=false -Dvapi=false -Dsmoke-tests=false
-          sudo ninja -C "$RUNNER_TEMP/gtk4-layer-shell/build" install
+        run: sudo apt-get update && sudo apt-get install --yes --no-install-recommends pkg-config libudev-dev libxkbcommon-dev libfontconfig1-dev libwayland-dev
       - uses: dtolnay/rust-toolchain@stable
       - name: Build
         run: cargo build --release --locked --workspace

@@ -9,3 +9,14 @@ license = "MIT"
 # std::fs::File::lock is stable from Rust 1.89.0 (library/std/src/fs.rs,
 # `#[stable(feature = "file_lock", since = "1.89.0")]`).
 rust-version = "1.89"
+
+# iced 0.14.0 plus iced master ed36c6e1, which keeps iced_wgpu off 2-bit-alpha
+# surface formats (DECISIONS: "The popup's view is iced on iced_exwlshell").
+# iced_wgpu reaches the other four by path in that repository, so they come
+# from it too.
+[patch.crates-io]
+iced_wgpu = { git = "https://github.com/yuxqiu/iced", rev = "77e7f24f5ef4e58c670519bb5c1ccf058b4eb121" }
+iced_graphics = { git = "https://github.com/yuxqiu/iced", rev = "77e7f24f5ef4e58c670519bb5c1ccf058b4eb121" }
+iced_core = { git = "https://github.com/yuxqiu/iced", rev = "77e7f24f5ef4e58c670519bb5c1ccf058b4eb121" }
+iced_futures = { git = "https://github.com/yuxqiu/iced", rev = "77e7f24f5ef4e58c670519bb5c1ccf058b4eb121" }
+iced_debug = { git = "https://github.com/yuxqiu/iced", rev = "77e7f24f5ef4e58c670519bb5c1ccf058b4eb121" }

@@ -38,6 +38,18 @@ CONFIG=$XDG_CONFIG_HOME/cablegram/config.toml
 # A rerun with the same WORK starts from a clean fixture.
 rm -rf "$SYSFS" "$REPORTS" "$OUT" "$XDG_CONFIG_HOME"
 mkdir -p "$OUT" "$REPORTS" "$(dirname "$CONFIG")"
+# Cards are drawn in Fira Sans from the dev shell, not in whatever font the
+# machine has, so the screenshots look the same everywhere. The steps that
+# test font handling set their own FONTCONFIG_FILE.
+FONTCONFIG_FILE=$WORK/fonts.conf
+export FONTCONFIG_FILE
+cat >"$FONTCONFIG_FILE" <<EOF
+<?xml version="1.0"?>
+<fontconfig>
+  <dir>$CABLEGRAM_E2E_CARD_FONTS</dir>
+  <alias binding="strong"><family>sans-serif</family><prefer><family>Fira Sans</family></prefer></alias>
+</fontconfig>
+EOF
 # The Wayland socket lives here, and Unix socket paths are limited to 108
 # bytes (sun_path), so this stays a short temp dir even when WORK is long.
 XDG_RUNTIME_DIR=$(mktemp -d)
@@ -135,11 +147,13 @@ expect_none() { # shot side [idle shot]
 
 # --- run -------------------------------------------------------------------
 # Timing, from the popup's constants:
-# - A card is logged when shown, then slides in over 300 ms
-#   (crates/cablegram/src/view/mod.rs SLIDE_IN_MS). SETTLE_FRAME adds 50 ms, three frames of the headless
+# - A card is logged as its slide-in starts (or, already on screen, when it
+#   changes), then slides in over 300 ms (crates/cablegram/src/model/stack.rs
+#   SLIDE_IN). SETTLE_FRAME adds 50 ms, three frames of the headless
 #   output's 60 Hz, for the last frame to reach the screenshot.
 # - It hides 4 s after it was shown (crates/cablegram/src/model/tracker.rs
-#   VISIBLE_FOR), then fades over 350 ms (view/mod.rs FADE_OUT_MS); the
+#   VISIBLE_FOR), then slides out over 300 ms (model/stack.rs SLIDE_OUT);
+#   its slot then closes over 150 ms (model/stack.rs CLOSE_UP). The
 #   port's card follows new data for 8 s after the plug (model/inventory.rs UPDATE_WINDOW). The
 #   gap above a card is 8 px (view/mod.rs CARD_GAP).
 # - A device first read up to 1 s before a plug counts as that plug's
@@ -153,7 +167,7 @@ SETTLE_FRAME=0.05
 VISIBLE_FOR=4
 UPDATE_WINDOW=8
 PLUG_LOOKBACK=1
-FADE_OUT=0.35
+SLIDE_OUT=0.3
 CARD_GAP=8
 WAIT_LIMIT=5
 
@@ -182,11 +196,12 @@ shot_card() { # name logged-text [mid-name]
   LAST_SHOWN_AT=$shown_at
 }
 
-start_popup() { # extra args...
+start_popup() { # extra args...; REPORT_DIR overrides $REPORTS
   : >"$WORK/popup.log"
-  # Headless sway renders with pixman, so there is no GPU for GTK's Vulkan
-  # renderer.
-  GSK_RENDERER=cairo "$BIN" --sysfs-root "$SYSFS" --report-dir "$REPORTS" "$@" >>"$WORK/popup.log" 2>&1 &
+  # The headless session has no GPU: wgpu draws with OpenGL on Mesa's
+  # software driver (llvmpipe).
+  WGPU_BACKEND=gl LIBGL_ALWAYS_SOFTWARE=1 "$BIN" --sysfs-root "$SYSFS" --report-dir "${REPORT_DIR:-$REPORTS}" "$@" \
+    >>"$WORK/popup.log" 2>&1 &
   POPUP_PID=$!
 }
 stop_popup() { kill "$POPUP_PID"; wait "$POPUP_PID" 2>/dev/null || true; }
@@ -274,8 +289,78 @@ echo "ok: refuses to start when the --config file is missing"
 # From here on, the config file puts port0 on the right. Checks 1 to 4 run
 # with it alone; later ones pass --side port0=left, which must win over it.
 printf '[sides]\nport0 = "right"\n' >"$CONFIG"
+
+#    A report directory that can't be watched (here: its parent is
+#    missing) needs the setting fixed, so it stops with status 2 as well.
+REPORT_DIR=$WORK/no-such-parent/reports start_popup
+wait_exit "unwatchable report directory"
+(( EXIT_STATUS == 2 )) || fail "unwatchable report directory: expected exit status 2, got $EXIT_STATUS"
+grep -qF "cannot watch $WORK/no-such-parent/reports" "$WORK/popup.log" ||
+  fail "unwatchable report directory: error doesn't name it: $(cat "$WORK/popup.log")"
+echo "ok: refuses to run with a report directory it can't watch"
+
+#    libwayland-client is loaded at run time, so a missing one shows at
+#    startup: status 2, since a restart won't find it either. A compositor
+#    that isn't there gives status 1: it may be there after a restart.
+#    The dev shell's LD_LIBRARY_PATH is the only way a cargo build finds the
+#    library; a packaged binary (BIN=…) finds it through its RUNPATH, which
+#    can't be hidden, so this case is skipped for it, and says so.
+if readelf -d "$BIN" | grep -q 'RUNPATH.*wayland'; then
+  echo "skip: no Wayland library ($BIN finds it through its RUNPATH)"
+else
+  LD_LIBRARY_PATH= start_popup
+  wait_exit "no Wayland library"
+  (( EXIT_STATUS == 2 )) || fail "no Wayland library: expected exit status 2, got $EXIT_STATUS"
+  grep -qF "cannot load libwayland-client" "$WORK/popup.log" ||
+    fail "no Wayland library: error doesn't say what is missing: $(cat "$WORK/popup.log")"
+  echo "ok: refuses to start without libwayland-client"
+fi
+WAYLAND_DISPLAY=wayland-cablegram-none start_popup
+wait_exit "no compositor"
+(( EXIT_STATUS == 1 )) || fail "no compositor: expected exit status 1, got $EXIT_STATUS"
+grep -qF "cannot reach the compositor" "$WORK/popup.log" ||
+  fail "no compositor: error doesn't say so: $(cat "$WORK/popup.log")"
+echo "ok: exits with status 1 when the compositor isn't there"
+
+#    Without a GPU driver wgpu has no adapter, and without a font there is
+#    nothing to draw the text with: either stops it at startup with status 2
+#    and says what to install, rather than at the first plug. No Vulkan
+#    driver files and no EGL vendor files hide every driver.
+VK_DRIVER_FILES=/nonexistent VK_ICD_FILENAMES=/nonexistent __EGL_VENDOR_LIBRARY_FILENAMES=/nonexistent \
+  start_popup
+wait_exit "no GPU driver"
+(( EXIT_STATUS == 2 )) || fail "no GPU driver: expected exit status 2, got $EXIT_STATUS"
+grep -qF "no Vulkan or OpenGL (EGL) driver found" "$WORK/popup.log" ||
+  fail "no GPU driver: error doesn't say what is missing: $(cat "$WORK/popup.log")"
+echo "ok: refuses to start without a GPU driver"
+mkdir -p "$WORK/no-fonts"
+printf '<?xml version="1.0"?>\n<fontconfig><dir>%s</dir></fontconfig>\n' "$WORK/no-fonts" >"$WORK/no-fonts.conf"
+FONTCONFIG_FILE=$WORK/no-fonts.conf start_popup
+wait_exit "no font"
+(( EXIT_STATUS == 2 )) || fail "no font: expected exit status 2, got $EXIT_STATUS"
+grep -qF "no font: fontconfig matches nothing for sans-serif" "$WORK/popup.log" ||
+  fail "no font: error doesn't say what is missing: $(cat "$WORK/popup.log")"
+echo "ok: refuses to start without a font"
+#    The card's font is the one fontconfig picks for sans-serif, with the
+#    configuration's rules applied: here one that prefers a serif face.
+cat >"$WORK/serif.conf" <<EOF
+<?xml version="1.0"?>
+<fontconfig>
+  <dir>$CABLEGRAM_E2E_FONTS</dir>
+  <alias binding="strong"><family>sans-serif</family><prefer><family>DejaVu Serif</family></prefer></alias>
+</fontconfig>
+EOF
+FONTCONFIG_FILE=$WORK/serif.conf start_popup
+wait_for_log "cablegram: ready" >/dev/null
+grep -qF "cablegram: font: DejaVu Serif (" "$WORK/popup.log" ||
+  fail "font rules: the popup didn't take fontconfig's sans-serif: $(cat "$WORK/popup.log")"
+stop_popup
+echo "ok: the card's font follows fontconfig's rules for sans-serif"
+
 start_popup
 wait_for_log "cablegram: ready" >/dev/null
+grep -qF "cablegram: font: Fira Sans (" "$WORK/popup.log" ||
+  fail "card font: expected the dev shell's Fira Sans: $(cat "$WORK/popup.log")"
 grim "$OUT/idle.png"
 
 # 1. A USB4 display that charges the laptop, on port1 (left edge).
@@ -284,19 +369,35 @@ shot_card display "port1: 40 Gb/s | Display 27 · USB4 · 2 × 20 Gb/s | Chargin
 expect_card display left
 expect_none display right
 
-# 2. Still there shortly before its 4 s are up; gone once they and the fade
-#    have passed.
+# 2. Still there shortly before its 4 s are up; gone once they and the
+#    slide-out have passed. It leaves by sliding off the screen edge, not by
+#    fading where it stood: screenshots taken back to back during the
+#    slide-out must catch it partly drawn and cut off by the edge (its
+#    leftmost changed column at the edge, 14 px left of where it stood).
 sleep_until "$(echo "$LAST_SHOWN_AT + $VISIBLE_FOR - 0.5" | bc -l)"
 grim "$OUT/display-still.png"
 expect_card display-still left
-sleep_until "$(echo "$LAST_SHOWN_AT + $VISIBLE_FOR + $FADE_OUT + $SETTLE_FRAME" | bc -l)"
+region=$(measure_all "$OUT/idle.png" left)
+sleep_until "$(echo "$LAST_SHOWN_AT + $VISIBLE_FOR" | bc -l)"
+shots=()
+while (( $(echo "$(now) < $LAST_SHOWN_AT + $VISIBLE_FOR + $SLIDE_OUT" | bc -l) )); do
+  shot="$OUT/leaving-${#shots[@]}.png"
+  grim -g "$region" "$shot"
+  shots+=("$shot")
+done
+sleep_until "$(echo "$LAST_SHOWN_AT + $VISIBLE_FOR + $SLIDE_OUT + $SETTLE_FRAME" | bc -l)"
 grim "$OUT/display-hidden.png"
 expect_none display-hidden left
+full=$(changed display left)
+leaving=$(measure_all "$OUT/idle.png" left "${shots[@]}" |
+  awk -v full="$full" '$1 > 0 && $1 < full * 9 / 10 && $4 == 0' | wc -l)
+(( leaving > 0 )) || fail "leaving: no shot caught the card partly off the left edge ($(measure_all "$OUT/idle.png" left "${shots[@]}" | tr '\n' ';'))"
+echo "ok: the display's card slides off the screen edge ($leaving of ${#shots[@]} shots on the way)"
 unplug_display
 
 # 3. A USB 2 stick on port0 (right edge, from the config file). Its window was hidden
 #    before, so this also checks the slide-in plays: a sixth of the way in
-#    (the revealer eases out, so most of the card is already in by half),
+#    (the slide eases out, so most of the card is already in by half),
 #    only part of the card is drawn, and it comes in sideways from the
 #    edge: narrower than the whole card. (Its slot opens at the same time,
 #    so it is shorter too; a card that only rose out of its slot would be
@@ -341,8 +442,8 @@ display_at=$(wait_for_log "port1: 40 Gb/s")
 sleep_until "$(echo "$display_at + $PLUG_LOOKBACK" | bc -l)"
 plug_stick
 shot_card stacked "port0: 480 Mb/s"
-#    Then unplugging the display, whose card is at the bottom, fades its
-#    card and closes its slot: the stick's card above glides down by the
+#    Then unplugging the display, whose card is at the bottom, slides its
+#    card out and closes its slot: the stick's card above glides down by the
 #    display card's height and the gap. The display is unplugged right after
 #    the shot, well before its own card's 4 s are up, so the glide comes
 #    from the unplug; everything is measured afterwards from the saved
@@ -350,8 +451,8 @@ shot_card stacked "port0: 480 Mb/s"
 #    topmost changed row) partway: a jump would show it only at its old
 #    place and its new one. They cover only the region `measure_all`
 #    compares, which keeps each one quick, and run until the stick's card's
-#    own 4 s are up: the refresh, the fade (350 ms) and the slot closing
-#    (300 ms) take a fraction of that.
+#    own 4 s are up: the refresh, the slide-out (300 ms) and the slot
+#    closing (150 ms) take a fraction of that.
 unplug_display
 shots=()
 while (( $(echo "$(now) < $LAST_SHOWN_AT + $VISIBLE_FOR" | bc -l) )); do
@@ -373,37 +474,37 @@ final=$(tail -1 <<<"$rows")
 (( final >= end_top - 2 && final <= end_top + 2 )) || fail "reflow: the stick's card ended with its top at row $final, expected $end_top (rows: $(tr '\n' ' ' <<<"$rows"))"
 between=$(awk -v lo="$start_top" -v hi="$end_top" '$1 > lo + 2 && $1 < hi - 2' <<<"$rows" | wc -l)
 (( between > 0 )) || fail "reflow: the stick's card never sat between row $start_top and $end_top; it jumped (rows: $(tr '\n' ' ' <<<"$rows"))"
-echo "ok: the stick's card glides down after the display's fades ($between of ${#shots[@]} shots on the way)"
+echo "ok: the stick's card glides down after the display's slides out ($between of ${#shots[@]} shots on the way)"
 alive
 stop_popup
 
-# 6. A card shown after another on the same edge has faded sits at the
-#    bottom edge, as a lone card does: the faded card leaves no gap. port0's
-#    card goes above port1's in the column, so a gap would lift it. The
-#    stick is plugged as soon as the display's card has faded, while its
-#    slot is still closing (300 ms) and the window is still mapped at the
-#    display card's size: the case where a stale window size could show.
+# 6. A card shown after another on the same edge has left sits at the
+#    bottom edge, as a lone card does: the card that left leaves no gap.
+#    port0's card goes above port1's in the column, so a gap would lift it.
+#    The stick is plugged as soon as the display's card has slid out, while
+#    the edge's surface may still be closing: the case where a stale slot or
+#    surface could show.
 unplug_stick
 start_popup --side port0=left
 wait_for_log "cablegram: ready" >/dev/null
 plug_display
 shot_card display-again "port1: 40 Gb/s"
 display_at=$LAST_SHOWN_AT
-sleep_until "$(echo "$display_at + $VISIBLE_FOR + $FADE_OUT + $SETTLE_FRAME" | bc -l)"
+sleep_until "$(echo "$display_at + $VISIBLE_FOR + $SLIDE_OUT + $SETTLE_FRAME" | bc -l)"
 plug_stick
-shot_card after-fade "port0: 480 Mb/s"
-(( $(echo "$LAST_SHOWN_AT < $display_at + $VISIBLE_FOR + $FADE_OUT + $SLIDE_IN" | bc -l) )) ||
-  fail "after-fade: the stick's card showed after the display's slot had closed, so this step didn't cover the mapped window"
+shot_card after-leave "port0: 480 Mb/s"
+(( $(echo "$LAST_SHOWN_AT < $display_at + $VISIBLE_FOR + $SLIDE_OUT + $SLIDE_IN" | bc -l) )) ||
+  fail "after-leave: the stick's card showed long after the display's had left, so this step didn't cover its leaving"
 lone=$(bottom display left)
-after=$(bottom after-fade left)
-(( after >= lone - 2 && after <= lone + 2 )) || fail "after-fade: card bottom at row $after, a lone card's at $lone"
-echo "ok: a card shown after another faded sits at the bottom edge (row $after, lone card $lone)"
+after=$(bottom after-leave left)
+(( after >= lone - 2 && after <= lone + 2 )) || fail "after-leave: card bottom at row $after, a lone card's at $lone"
+echo "ok: a card shown after another left sits at the bottom edge (row $after, lone card $lone)"
 #    Nor does the wider display card leave its width behind: the stick's
 #    card is as wide as it was alone in step 3.
-narrow=$(width after-fade left)
+narrow=$(width after-leave left)
 (( narrow >= full_w - 2 && narrow <= full_w + 2 )) ||
-  fail "after-fade: the stick's card is $narrow columns wide, alone it was $full_w: the faded card still widens the edge"
-echo "ok: a card shown after a wider one faded keeps its own width ($narrow columns)"
+  fail "after-leave: the stick's card is $narrow columns wide, alone it was $full_w: the card that left still widens the edge"
+echo "ok: a card shown after a wider one left keeps its own width ($narrow columns)"
 alive
 stop_popup
 unplug_display
@@ -491,8 +592,8 @@ echo "ok: --blur on sway says the compositor can't blur, and still shows the car
 stop_popup
 unplug_stick
 
-#    niri, nested in the headless sway, has the protocol: with --blur, GTK
-#    must hand it a blur region for the card's surface (libwayland logs
+#    niri, nested in the headless sway, has the protocol: with --blur, the
+#    popup must hand it a blur region for the card's surface (libwayland logs
 #    `set_blur_region(wl_region#…)`); without --blur, never. The check reads
 #    the protocol log, since a solid background shows no blur. niri renders
 #    with EGL, which LIBGL_ALWAYS_SOFTWARE points at Mesa's software driver:
@@ -515,7 +616,7 @@ protocol_log() { # name extra-args...
   wait_for_log "cablegram: ready" >/dev/null
   plug_stick
   wait_for_log "port0: 480 Mb/s" >/dev/null
-  # GTK sends the region with a frame of the slide-in.
+  # The region is sent with a frame of the slide-in.
   sleep "$SLIDE_IN"
   alive
   stop_popup
@@ -526,11 +627,11 @@ protocol_log niri-blur --blur
 if grep -q "without blur" "$WORK/niri-blur.log"; then
   fail "niri-blur: $(grep "without blur" "$WORK/niri-blur.log")"
 fi
-grep -q 'set_blur_region(wl_region#' "$WORK/niri-blur.log" || fail "niri-blur: GTK sent niri no blur region"
+grep -q 'set_blur_region(wl_region#' "$WORK/niri-blur.log" || fail "niri-blur: the popup sent niri no blur region"
 echo "ok: --blur on niri gives the card's surface a blur region"
 protocol_log niri-plain
 if grep -q 'set_blur_region(wl_region#' "$WORK/niri-plain.log"; then
-  fail "niri-plain: GTK sent a blur region without --blur"
+  fail "niri-plain: the popup sent a blur region without --blur"
 fi
 echo "ok: without --blur, no blur region"
 kill "$NIRI_PID"
@@ -583,8 +684,9 @@ expect_card named-second left idle-second
 echo "ok: --monitor $second shows the card there only"
 stop_popup
 unplug_stick
-#    A named monitor plugged in while the popup runs: GDK lists it before it
-#    knows its name, so it must be matched once the name arrives. Sway names
+#    A named monitor plugged in while the popup runs: the compositor
+#    announces it before its name (wl_output's `name` event comes after the
+#    global), so it must be matched once the name arrives. Sway names
 #    headless outputs in order, so the next one's name is known ahead.
 third="HEADLESS-$(( $(outputs | wc -w) + 1 ))"
 start_popup --side port0=left --monitor "$third"

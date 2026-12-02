@@ -34,10 +34,9 @@ impl Source {
         }
     }
 
-    /// The first reading, with each of its ports' firmware side, if any
-    /// (`SysfsReader::firmware_positions`), from the same pass over sysfs.
-    pub fn first_reading(&mut self) -> (Observation, BTreeMap<PortName, Option<String>>) {
-        let observation = self.observe();
-        (observation, self.sysfs.firmware_positions())
+    /// Each port's firmware side, if any, for the ports of the last
+    /// `observe` (`SysfsReader::firmware_positions`).
+    pub fn firmware_positions(&self) -> BTreeMap<PortName, Option<String>> {
+        self.sysfs.firmware_positions()
     }
 }

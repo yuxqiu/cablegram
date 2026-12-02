@@ -45,9 +45,9 @@ pub struct Args {
     /// Read hardware state from this tree instead of /sys (for tests).
     #[arg(long, default_value = "/sys", hide = true)]
     sysfs_root: PathBuf,
-    /// Blur what is behind the cards. Needs GTK 4.24 and a compositor with
-    /// the ext-background-effect protocol; without them, cablegram says why
-    /// and draws plain cards.
+    /// Blur what is behind the cards. Needs a compositor with the
+    /// ext-background-effect protocol; without it, cablegram says why and
+    /// draws plain cards.
     #[arg(long)]
     blur: bool,
     /// How opaque the cards' fill is, from 0 (clear) to 1 (opaque), with or

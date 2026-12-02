@@ -189,3 +189,10 @@
 ## 2026-12-01 20:47 UTC
 
 - Merged the per-device cards work onto main after the config-file commit (6b4af21). Code merged cleanly; DECISIONS, SESSION_LOG, HANDOFF, RUNBOOK and the e2e script conflicted only where both branches appended, kept both. 151 Cargo tests, e2e 46 checks, `nix flake check` pass.
+
+## 2026-12-01 22:36 UTC
+
+- Migrated the popup's view from GTK 4 to iced 0.14 on iced_exwlshell 0.21.4, iced from a fork via `[patch.crates-io]` (DECISIONS: "The popup's view is iced on iced_exwlshell", replacing the GTK view, the fade-out and the GTK 4.24 blur requirement). Uncommitted.
+- New: `model/stack.rs` (slide-in, slide-out, 150 ms close-up, pure and tested), `view/` (`EdgeSurfaces`, `Slide`, `probe`, `startup`), `watch.rs` (udev and report-directory streams, tested), `Monitors::edges`, `Backdrop::choose`. Startup exits with status 2 without a GPU driver, a font or a watchable report directory. cablegram prefers the low-power GPU.
+- GTK removed from code, Cargo, Nix (closure 1005 MB / 286 paths to 100 MB / 32), the release workflow (now ubuntu-22.04 and -arm), README and RUNBOOK.
+- e2e adapted (renderer env, slide-out instead of fade) and extended to 51 checks; `scripts/gpu-translucency-check.sh` added and shown to fail on crates.io iced_wgpu 0.14.0. New tests and checks mutation-checked. Four review rounds.

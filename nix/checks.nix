@@ -91,7 +91,8 @@ let
   ];
 
   # Workspace-wide checks reuse the cablegram package's sources, vendored
-  # crates and build inputs, and replace its build with one command.
+  # crates and build inputs, and replace its build with one command. There
+  # is no binary to patch afterwards.
   workspaceCheck =
     name: nativeBuildInputs: command:
     self.packages.${system}.cablegram.overrideAttrs (old: {
@@ -100,6 +101,7 @@ let
       buildPhase = command;
       doCheck = false;
       installPhase = "touch $out";
+      postFixup = "";
     });
 in
 {

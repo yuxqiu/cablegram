@@ -405,13 +405,15 @@ fn cable_without_partner_is_not_a_plug() {
 }
 
 #[test]
-fn first_reading_gives_every_ports_firmware_position() {
+fn every_observed_port_has_its_firmware_position() {
     let m = Machine::new();
     write(
         &m.typec().join("port1/physical_location"),
         &[("horizontal_position", "left")],
     );
-    let (_, positions) = m.source().first_reading();
+    let mut source = m.source();
+    source.observe();
+    let positions = source.firmware_positions();
     assert_eq!(positions[&PortName("port0".into())], None);
     assert_eq!(
         positions[&PortName("port1".into())].as_deref(),

@@ -15,13 +15,25 @@ let
     {
       pname,
       description,
-      nativeBuildInputs ? [ ],
       buildInputs,
+      postFixup ? "",
+      passthru ? { },
     }:
     pkgs.rustPlatform.buildRustPackage {
-      inherit pname src buildInputs;
+      inherit
+        pname
+        src
+        buildInputs
+        postFixup
+        passthru
+        ;
       version = (lib.importTOML ../Cargo.toml).workspace.package.version;
-      cargoLock.lockFile = ../Cargo.lock;
+      cargoLock = {
+        lockFile = ../Cargo.lock;
+        # The iced crates patched from git (`[patch.crates-io]` in
+        # Cargo.toml) all come from this one checkout.
+        outputHashes."iced_core-0.14.0" = "sha256-Br3hA0FTvZOvibtxgYb0rtP2W/Tp9ia8OYCu7U8Qg2w=";
+      };
       cargoBuildFlags = [
         "-p"
         pname
@@ -30,7 +42,7 @@ let
         "-p"
         pname
       ];
-      nativeBuildInputs = [ pkgs.pkg-config ] ++ nativeBuildInputs;
+      nativeBuildInputs = [ pkgs.pkg-config ];
       meta = {
         inherit description;
         license = lib.licenses.mit;
@@ -38,6 +50,16 @@ let
         mainProgram = pname;
       };
     };
+  # wgpu loads the GPU driver's loader (Vulkan, or EGL through
+  # libwayland-egl) and libwayland-client with dlopen at run time, so
+  # linking doesn't record them. The drivers themselves come from the
+  # system (NixOS `hardware.graphics`, or `targets.genericLinux.gpu` in
+  # Home Manager).
+  popupRuntimeLibraries = lib.makeLibraryPath [
+    pkgs.wayland
+    pkgs.vulkan-loader
+    pkgs.libGL
+  ];
 in
 {
   cablegram-powerd = workspaceCrate {
@@ -48,11 +70,16 @@ in
   cablegram = workspaceCrate {
     pname = "cablegram";
     description = "Layer-shell card at the screen edge showing USB-C link speed and charging power on plug";
-    nativeBuildInputs = [ pkgs.wrapGAppsHook4 ];
     buildInputs = [
-      pkgs.systemd
-      pkgs.gtk4
-      pkgs.gtk4-layer-shell
+      pkgs.systemdLibs
+      pkgs.libxkbcommon
+      pkgs.wayland
+      pkgs.fontconfig
     ];
+    postFixup = ''
+      patchelf --add-rpath ${popupRuntimeLibraries} $out/bin/cablegram
+    '';
+    # For the dev shell, whose cargo-built binary has no such rpath.
+    passthru.runtimeLibraries = popupRuntimeLibraries;
   };
 }

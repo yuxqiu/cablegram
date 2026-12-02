@@ -5,7 +5,7 @@
 //!
 //! The timing follows CablePeek (`App.swift`, `refresh()` and
 //! `Overlay.show`): a card appears on plug, updates while data arrives
-//! during the first seconds, and fades out a few seconds after it last
+//! during the first seconds, and goes away a few seconds after it last
 //! changed.
 
 use std::collections::BTreeMap;
@@ -63,7 +63,7 @@ impl fmt::Display for CardId {
 pub enum Effect {
     /// Show the card, or replace the one already shown with this id.
     Show { id: CardId, card: Card },
-    /// Fade out this card.
+    /// Take this card away (it slides out).
     Hide { id: CardId },
 }
 
@@ -93,7 +93,7 @@ enum CardState {
         card: Card,
         hide_at: Instant,
     },
-    /// Faded out, or present at startup and never shown. The card is kept
+    /// Taken away, or present at startup and never shown. The card is kept
     /// so that rendering the same card again doesn't bring it back.
     Hidden {
         card: Card,
@@ -436,7 +436,7 @@ mod tests {
         tracker.observe(reading(&["port0"], &[HUB]), t0);
         let late = t0 + UPDATE_WINDOW + ms(10_000);
         let keyboard = tracker.observe(reading(&["port0"], &[HUB, KEYBOARD]), late);
-        // The port's card has faded by now; the keyboard brings no card.
+        // The port's card has gone by now; the keyboard brings no card.
         assert_eq!(hidden(&keyboard), ["port0"]);
         assert!(shown(&keyboard).is_empty());
         let stick = tracker.observe(reading(&["port0"], &[HUB, KEYBOARD, STICK]), late);
@@ -486,7 +486,7 @@ mod tests {
         let t0 = t0 + ms(2000);
         tracker.observe(reading(&["port0"], &[HUB, STICK]), t0);
         let late = t0 + UPDATE_WINDOW + ms(1000);
-        // The port's card and the first stick's have faded by now.
+        // The port's card and the first stick's have gone by now.
         tracker.observe(reading(&["port0"], &[HUB, STICK, STICK_2]), late);
         let effects = tracker.observe(reading(&[], &[]), late + ms(1000));
         assert_eq!(hidden(&effects), ["port0 2-3.2"]);
@@ -552,7 +552,7 @@ mod tests {
     }
 
     #[test]
-    fn a_medium_shows_the_ports_card_again_in_the_window_after_it_faded() {
+    fn a_medium_shows_the_ports_card_again_in_the_window_after_it_went() {
         let t0 = Instant::now();
         let mut tracker = Tracker::new(reading(&[], &[]), t0);
         tracker.observe(reading(&["port0"], &[reader(Medium::Empty)]), t0);
@@ -576,7 +576,7 @@ mod tests {
     }
 
     #[test]
-    fn a_medium_shows_a_held_back_readers_card_again_after_it_faded() {
+    fn a_medium_shows_a_held_back_readers_card_again_after_it_went() {
         // A USB 3 reader held to USB 2 behind a USB 3 hub keeps a card,
         // empty or not.
         let reader = |medium| {

@@ -9,7 +9,7 @@ use serde::Deserialize;
 
 use crate::model::observation::PortName;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
 #[serde(try_from = "String")]
 pub enum Side {
     Left,
@@ -99,21 +99,13 @@ impl Monitors {
 }
 
 /// The screen edge of every port present at startup. Sides are resolved
-/// once; a port that appears later has none (`Sides::unplaced`).
+/// once; a port that appears later has none.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Sides(BTreeMap<PortName, Side>);
 
 impl Sides {
     pub fn side(&self, port: &PortName) -> Option<Side> {
         self.0.get(port).copied()
-    }
-
-    /// The first of `ports` that has no side, if any.
-    pub fn unplaced<'a>(
-        &self,
-        ports: impl IntoIterator<Item = &'a PortName>,
-    ) -> Option<&'a PortName> {
-        ports.into_iter().find(|port| !self.0.contains_key(*port))
     }
 }
 
@@ -178,12 +170,10 @@ mod tests {
     }
 
     #[test]
-    fn a_port_that_appears_later_is_unplaced() {
+    fn a_port_that_appears_later_has_no_side() {
         let sides = resolve_sides(&firmware(&[("port0", Some("left"))]), &BTreeMap::new()).unwrap();
-        let (port0, port2) = (port("port0"), port("port2"));
-        assert_eq!(sides.unplaced([&port0]), None);
-        assert_eq!(sides.unplaced([&port0, &port2]), Some(&port2));
-        assert_eq!(sides.side(&port2), None);
+        assert_eq!(sides.side(&port("port0")), Some(Side::Left));
+        assert_eq!(sides.side(&port("port2")), None);
     }
 
     #[test]

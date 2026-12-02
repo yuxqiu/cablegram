@@ -58,7 +58,7 @@ in
       '';
     };
     blur = lib.mkEnableOption ''
-      blur behind the cards. Needs GTK 4.24 and a compositor with the
+      blur behind the cards. Needs a compositor with the
       ext-background-effect-v1 protocol (niri 26.04, Hyprland 0.56, KDE
       Plasma 6.7 or newer; not Sway). Where the cards can't be blurred,
       cablegram logs why and draws them plain'';
@@ -96,8 +96,8 @@ in
         # session that starts before the Type-C ports exist still gets the
         # popup once they do…
         RestartSec = "5s";
-        # …except when restarting can't help (no layer-shell support, or a
-        # port with no side): cablegram's EXIT_CANNOT_RUN.
+        # …except with cablegram's status 2: restarting can't help
+        # (`Failure::CannotRun` in its main.rs).
         RestartPreventExitStatus = 2;
       };
       Install.WantedBy = [ "graphical-session.target" ];

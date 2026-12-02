@@ -1,68 +1,75 @@
 //! Shows a card at the screen edge when something is plugged into a USB-C
-//! port. Wiring only: events in, `Tracker` decides, `view` draws.
+//! port. Wiring only: events in, `Tracker` decides, `view` draws. Runs as an
+//! iced_exwlshell daemon: udev, the report directory, timers and the
+//! surfaces' frames are its messages.
 
 mod view;
+mod watch;
 
-use std::cell::RefCell;
+use std::cell::Cell;
+use std::path::PathBuf;
 use std::process::ExitCode;
-use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use cablegram::input::Source;
-use cablegram::model::backdrop::{self, Backdrop};
+use cablegram::model::backdrop::Backdrop;
 use cablegram::model::placement::{self, SideError, Sides};
+use cablegram::model::stack::{Shown, Stack};
 use cablegram::model::tracker::{Effect, Tracker};
 use cablegram::settings::{self, Args, Settings};
 use clap::Parser;
-use gtk4::{self as gtk, gio, glib, prelude::*};
-use usbeehive::watch::{Watcher, WatcherConfig};
+use iced::{Color, Element, Font, Subscription, Task, window};
+use iced_exwlshell::settings::{ExWlSettings, LayerShellSettings, StartMode};
+use iced_exwlshell::to_exwlshell_message;
+use iced_wayland_subscriber::shell::{ShellEvent, ShellReceiver};
+use view::{EdgeSurfaces, OutputChange, Style, SurfaceChange};
+use watch::WatchError;
+use wayland_client::{ConnectError, Connection};
 
 /// Coalesces the burst of uevents one plug produces (CablePeek: `soon()`,
 /// 0.1 s).
 const DEBOUNCE: Duration = Duration::from_millis(100);
 
-struct App {
-    source: Source,
-    tracker: Tracker,
-    sides: Sides,
-    overlay: view::Overlay,
-    refresh_pending: bool,
-    main_loop: glib::MainLoop,
-    /// Why the main loop was stopped, for `run` to return.
-    fatal: Option<String>,
-    tick: Option<glib::SourceId>,
-}
-
 /// Why the popup stopped.
 enum Failure {
     /// Restarting won't help until the setup changes: the Home Manager
-    /// service doesn't restart on `EXIT_CANNOT_RUN`.
+    /// service doesn't restart on its status, 2.
     CannotRun(String),
     /// Anything else, which a restart may fix.
     Stopped(String),
 }
 
-impl From<String> for Failure {
-    fn from(message: String) -> Self {
-        Failure::Stopped(message)
+impl Failure {
+    /// Logs why the popup stopped and gives its exit status: 2 when it
+    /// can't run, as for cablegram-powerd, 1 otherwise.
+    fn report(&self) -> u8 {
+        let (status, message) = match self {
+            Failure::CannotRun(message) => (2, message),
+            Failure::Stopped(message) => (1, message),
+        };
+        eprintln!("cablegram: {message}");
+        status
     }
 }
 
-/// Exit status for `Failure::CannotRun`, as for cablegram-powerd.
-const EXIT_CANNOT_RUN: u8 = 2;
-
 fn main() -> ExitCode {
-    match load_settings(Args::parse()).and_then(run) {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(Failure::CannotRun(e)) => {
-            eprintln!("cablegram: {e}");
-            ExitCode::from(EXIT_CANNOT_RUN)
-        }
-        Err(Failure::Stopped(e)) => {
-            eprintln!("cablegram: {e}");
-            ExitCode::FAILURE
-        }
+    view::startup::prefer_low_power_gpu();
+    if std::env::var_os("RUST_LOG").is_some() {
+        env_logger::init();
     }
+    match load_settings(Args::parse())
+        .and_then(prepare)
+        .and_then(|(app, font)| run(app, font))
+    {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(failure) => ExitCode::from(failure.report()),
+    }
+}
+
+/// Stops the popup from inside the daemon, which has no way to return a
+/// status.
+fn stop(failure: Failure) -> ! {
+    std::process::exit(failure.report().into());
 }
 
 /// The settings from `args` and the config file. A bad setting or an
@@ -75,169 +82,305 @@ fn load_settings(args: Args) -> Result<Settings, Failure> {
     Ok(settings::resolve(args, file_settings))
 }
 
-fn run(settings: Settings) -> Result<(), Failure> {
-    gtk::init().map_err(|e| format!("cannot start GTK: {e}"))?;
-    if !gtk4_layer_shell::is_supported() {
+struct App {
+    source: Source,
+    tracker: Tracker,
+    sides: Sides,
+    /// cablegram-powerd's reports, watched for changes.
+    report_dir: PathBuf,
+    /// The cards on screen and where each is in its animation.
+    stack: Stack,
+    surfaces: EdgeSurfaces,
+    /// Set at each message, for the frame drawn after it.
+    now: Instant,
+    refresh_pending: bool,
+    /// Which tracker timer is current: a timer task can't be cancelled, so
+    /// one set before the last step does nothing when it fires.
+    tick: u64,
+    started: Started,
+}
+
+/// The event sources outside Wayland.
+#[derive(Debug, Clone, Copy)]
+enum Watch {
+    Udev,
+    /// cablegram-powerd's report directory.
+    Reports,
+}
+
+/// Which watches have started: each stream's first item comes once it
+/// watches, so nothing plugged in after both have is missed.
+#[derive(Default)]
+struct Started {
+    udev: bool,
+    reports: bool,
+}
+
+impl Started {
+    fn all(&self) -> bool {
+        self.udev && self.reports
+    }
+
+    fn mark(&mut self, watch: Watch) {
+        match watch {
+            Watch::Udev => self.udev = true,
+            Watch::Reports => self.reports = true,
+        }
+    }
+}
+
+/// Everything the popup checks before it shows anything: the compositor,
+/// the GPU, the font, the hardware and the settings. Returns the app and
+/// the cards' font.
+fn prepare(settings: Settings) -> Result<(App, Font), Failure> {
+    let connection = Connection::connect_to_env().map_err(|e| match e {
+        // Loaded at run time (wayland-sys `dlopen`), so a missing library
+        // shows here, not when the binary starts; a restart won't find it.
+        ConnectError::NoWaylandLib => Failure::CannotRun(
+            "cannot load libwayland-client: install it (Debian and Ubuntu: \
+             libwayland-client0). On NixOS, run the packaged cablegram (`nix run`, or \
+             the Home Manager module), or a cargo build inside `nix develop`"
+                .into(),
+        ),
+        // The compositor may not be up yet, or `WAYLAND_DISPLAY` not yet set.
+        ConnectError::NoCompositor | ConnectError::InvalidFd => {
+            Failure::Stopped(format!("cannot reach the compositor: {e}"))
+        }
+    })?;
+    let compositor = view::probe::probe(&connection, settings.blur).map_err(Failure::Stopped)?;
+    // The probe's connection isn't the UI's: iced_exwlshell opens its own.
+    drop(connection);
+    if !compositor.layer_shell {
         return Err(Failure::CannotRun(
             "the compositor does not support the layer-shell protocol \
              (GNOME doesn't; Sway, Hyprland, niri and KDE do)"
                 .into(),
         ));
     }
-
-    // Subscribe before the first reading, so no change falls between them;
-    // events queue until the main loop runs. `block` brings the disks of
-    // storage devices: usb-storage adds them after its scan delay, after the
-    // `usb` events, and a card reader reports a medium going in or out as a
-    // `change` of its disk.
-    let mut watcher = Watcher::with_config(&WatcherConfig {
-        subsystems: vec![
-            "usb".into(),
-            "typec".into(),
-            "thunderbolt".into(),
-            "block".into(),
-        ],
-    })
-    .map_err(|e| format!("cannot watch udev: {e}"))?;
-    // The helper rewrites its reports after every power change; that is a
-    // reason to look again even without a uevent here.
-    let monitor = gio::File::for_path(&settings.report_dir)
-        .monitor_directory(gio::FileMonitorFlags::NONE, gio::Cancellable::NONE)
-        .map_err(|e| format!("cannot watch {}: {e}", settings.report_dir.display()))?;
+    let gpu = view::startup::gpu_adapter().map_err(Failure::CannotRun)?;
+    eprintln!("cablegram: GPU adapter: {gpu}");
+    let card_font = view::startup::card_font().map_err(Failure::CannotRun)?;
+    let font = view::startup::load(&card_font).map_err(Failure::CannotRun)?;
+    eprintln!(
+        "cablegram: font: {} ({})",
+        card_font.family,
+        card_font.file.display()
+    );
 
     let mut source = Source::new(&settings.sysfs_root, &settings.report_dir);
-    // A reading's time is taken before it starts, here as in `step`.
+    // A reading's time is taken before it starts, here as in `refresh`.
     let read_at = Instant::now();
-    let (initial, firmware) = source.first_reading();
+    let initial = source.observe();
+    let firmware = source.firmware_positions();
     let sides = placement::resolve_sides(&firmware, &settings.sides).map_err(|e| match e {
         // Needs a side setting; a restart reads the same firmware.
         SideError::Unknown { .. } => Failure::CannotRun(e.to_string()),
         // The port may still appear, once the Type-C driver has loaded.
         SideError::NoSuchPort(_) => Failure::Stopped(e.to_string()),
     })?;
-    let backdrop = backdrop(settings.blur);
-    let app = Rc::new(RefCell::new(App {
+    let backdrop = match &compositor.blur {
+        None => Backdrop::Plain,
+        Some(Ok(())) => Backdrop::Blurred,
+        Some(Err(blocker)) => {
+            eprintln!("cablegram: drawing the cards without blur: {blocker}");
+            Backdrop::Plain
+        }
+    };
+    let style = Style::new(backdrop, settings.opacity, font);
+    let app = App {
         source,
         tracker: Tracker::new(initial, read_at),
         sides,
-        overlay: view::Overlay::new(backdrop, backdrop.fill(settings.opacity), settings.monitors),
+        report_dir: settings.report_dir,
+        stack: Stack::default(),
+        surfaces: EdgeSurfaces::new(style, settings.monitors),
+        now: Instant::now(),
         refresh_pending: false,
-        main_loop: glib::MainLoop::new(None, false),
-        fatal: None,
-        tick: None,
-    }));
-
-    let on_uevent = app.clone();
-    glib_unix::unix_fd_add_local(watcher.fd(), glib::IOCondition::IN, move |_, _| {
-        watcher.drain();
-        schedule_refresh(&on_uevent);
-        glib::ControlFlow::Continue
-    });
-
-    let on_report = app.clone();
-    monitor.connect_changed(move |_, _, _, _| schedule_refresh(&on_report));
-
-    // Monitors plugged in or out, or learning their names, change where the
-    // cards show.
-    let on_monitors = app.clone();
-    view::watch_monitors(move || on_monitors.borrow_mut().overlay.sync_monitors());
-
-    eprintln!("cablegram: ready");
-    let main_loop = app.borrow().main_loop.clone();
-    main_loop.run();
-    match app.borrow_mut().fatal.take() {
-        Some(error) => Err(Failure::Stopped(error)),
-        None => Ok(()),
-    }
+        tick: 0,
+        started: Started::default(),
+    };
+    Ok((app, font))
 }
 
-/// The cards' backdrop: blurred if `blur` asks for it and every part of the
-/// chain can do it, otherwise plain, with the reason logged.
-fn backdrop(blur: bool) -> Backdrop {
-    if !blur {
-        return Backdrop::Plain;
-    }
-    let gtk_version = (gtk::major_version(), gtk::minor_version());
-    let gdk_wayland_disable = std::env::var("GDK_WAYLAND_DISABLE").ok();
-    let checked = backdrop::check_gtk(gtk_version, gdk_wayland_disable.as_deref())
-        .map_err(|blocker| blocker.to_string())
-        .and_then(|()| view::blur_probe::probe())
-        .and_then(|compositor| {
-            backdrop::check_compositor(compositor).map_err(|blocker| blocker.to_string())
-        });
-    match checked {
-        Ok(()) => Backdrop::Blurred,
-        Err(reason) => {
-            eprintln!("cablegram: drawing the cards without blur: {reason}");
-            Backdrop::Plain
+#[to_exwlshell_message]
+#[derive(Debug, Clone)]
+enum Message {
+    /// Something changed that a watch sees (`Err`: the watch failed).
+    Changed(Watch, Result<(), WatchError>),
+    /// Read the machine again (after `DEBOUNCE`).
+    Refresh,
+    /// The tracker's timer, by its number (`App::tick`).
+    Tick(u64),
+    /// A surface is drawing a frame.
+    Frame(window::Id),
+    Output(OutputChange),
+    /// The compositor closed a surface.
+    Closed(window::Id),
+}
+
+fn run(app: App, font: Font) -> Result<(), Failure> {
+    let (shell_broadcast, shell_events) = iced_wayland_subscriber::shell::channel();
+    // The daemon boots once; `Cell` hands it the app.
+    let boot = Cell::new(Some(app));
+    let subscribe_shell = shell_events.clone();
+    // The cards take no input, so no clipboard worker.
+    iced_exwlshell::disable_clipboard();
+    iced_exwlshell::build_pattern::daemon(
+        move || boot.take().expect("the daemon boots once"),
+        "cablegram",
+        App::update,
+        App::view,
+    )
+    .style(|_, _| iced::theme::Style {
+        background_color: Color::TRANSPARENT,
+        text_color: Color::WHITE,
+    })
+    .subscription(move |app: &App| app.subscription(&subscribe_shell))
+    .default_font(font)
+    .wl_settings(ExWlSettings {
+        // No surface until a card needs one.
+        layer_settings: LayerShellSettings {
+            start_mode: StartMode::Background,
+            ..Default::default()
+        },
+        shell_broadcast,
+        ..ExWlSettings::default()
+    })
+    .run()
+    .map_err(|e| Failure::Stopped(format!("the UI stopped: {e}")))
+}
+
+impl App {
+    fn subscription(&self, shell: &ShellReceiver) -> Subscription<Message> {
+        let mut subscriptions = vec![
+            Subscription::run(watch::uevents).map(|change| Message::Changed(Watch::Udev, change)),
+            Subscription::run_with(self.report_dir.clone(), |dir| {
+                watch::directory_changes(dir.clone())
+            })
+            .map(|change| Message::Changed(Watch::Reports, change)),
+            shell.listen().filter_map(|event| match event {
+                ShellEvent::OutputAdded(info) | ShellEvent::OutputUpdated(info) => {
+                    Some(Message::Output(OutputChange::Added {
+                        id: info.id,
+                        name: info.name.clone(),
+                    }))
+                }
+                ShellEvent::OutputRemoved(info) => {
+                    Some(Message::Output(OutputChange::Removed { id: info.id }))
+                }
+                _ => None,
+            }),
+            window::close_events().map(Message::Closed),
+        ];
+        if self.stack.is_animating(self.now) {
+            // `window::frames`, but with the window: each edge starts its
+            // cards' slides at its own first frame.
+            subscriptions.push(iced::event::listen_raw(|event, _, id| match event {
+                iced::Event::Window(window::Event::RedrawRequested(_)) => Some(Message::Frame(id)),
+                _ => None,
+            }));
         }
+        Subscription::batch(subscriptions)
     }
-}
 
-fn schedule_refresh(app: &Rc<RefCell<App>>) {
-    if std::mem::replace(&mut app.borrow_mut().refresh_pending, true) {
-        return;
-    }
-    let app = app.clone();
-    glib::timeout_add_local_once(DEBOUNCE, move || {
-        step(&app, |state, now| {
-            state.refresh_pending = false;
-            let observation = state.source.observe();
-            if let Some(port) = state.sides.unplaced(observation.ports.keys()) {
-                // Sides are resolved once, at startup. Under the Home Manager
-                // service, the restart resolves them again with this port.
-                state.fatal = Some(format!(
-                    "{port} appeared after startup; exiting so a restart can place it"
-                ));
-                state.main_loop.quit();
-                return Vec::new();
+    fn update(&mut self, message: Message) -> Task<Message> {
+        self.now = Instant::now();
+        let mut tasks = Vec::new();
+        match message {
+            Message::Changed(_, Err(WatchError::Unwatchable(e))) => stop(Failure::CannotRun(e)),
+            Message::Changed(_, Err(WatchError::Failed(e))) => stop(Failure::Stopped(e)),
+            Message::Changed(watch, Ok(())) => {
+                let was_ready = self.started.all();
+                self.started.mark(watch);
+                if !was_ready && self.started.all() {
+                    eprintln!("cablegram: ready");
+                }
+                tasks.push(self.schedule_refresh());
             }
-            state.tracker.observe(observation, now)
-        });
-    });
-}
-
-/// Runs one tracker step, draws its effects, and re-arms the timer for the
-/// tracker's next deadline.
-fn step(app: &Rc<RefCell<App>>, decide: fn(&mut App, Instant) -> Vec<Effect>) {
-    let mut state = app.borrow_mut();
-    let now = Instant::now();
-    let effects = decide(&mut state, now);
-    for effect in &effects {
-        match effect {
-            Effect::Show { id, card } => {
-                // One line per card shown, so the journal says what the user
-                // saw.
-                eprintln!("{id}: {card}");
-                let side = state
-                    .sides
-                    .side(&id.port)
-                    .expect("every port in a reading has a side: schedule_refresh exits otherwise");
-                state.overlay.show(id, side, card);
+            Message::Refresh => {
+                self.refresh_pending = false;
+                let observation = self.source.observe();
+                if let Some(port) = observation
+                    .ports
+                    .keys()
+                    .find(|port| self.sides.side(port).is_none())
+                {
+                    // Sides are resolved once, at startup. Under the Home
+                    // Manager service, the restart resolves them again with
+                    // this port.
+                    stop(Failure::Stopped(format!(
+                        "{port} appeared after startup; exiting so a restart can place it"
+                    )));
+                }
+                let effects = self.tracker.observe(observation, self.now);
+                tasks.extend(self.apply(effects));
             }
-            Effect::Hide { id } => state.overlay.hide(id),
+            Message::Tick(tick) => {
+                if tick == self.tick {
+                    let effects = self.tracker.tick(self.now);
+                    tasks.extend(self.apply(effects));
+                }
+            }
+            Message::Frame(id) => {
+                if let Some(side) = self.surfaces.side(id) {
+                    for (id, card) in self.stack.start_slides(side, self.now) {
+                        // One line per card shown, so the journal says what
+                        // the user saw: logged as its slide starts.
+                        eprintln!("{id}: {card}");
+                    }
+                }
+            }
+            Message::Output(change) => self.surfaces.output(change),
+            Message::Closed(id) => self.surfaces.closed(id),
+            _ => {}
         }
-    }
-
-    if let Some(old) = state.tick.take() {
-        old.remove();
-    }
-    if let Some(deadline) = state.tracker.next_deadline(now) {
-        // GLib timers count whole milliseconds and truncate; round up so the
-        // tick never runs before its deadline.
-        let delay = Duration::from_millis(
-            deadline
-                .saturating_duration_since(Instant::now())
-                .as_micros()
-                .div_ceil(1000) as u64,
-        );
-        let app_for_tick = app.clone();
-        state.tick = Some(glib::timeout_add_local_once(delay, move || {
-            step(&app_for_tick, |state, now| {
-                // This timer has fired; its id is no longer valid to remove.
-                state.tick = None;
-                state.tracker.tick(now)
+        self.stack.prune(self.now);
+        for change in self.surfaces.sync(&self.stack) {
+            tasks.push(match change {
+                SurfaceChange::Open { id, settings } => {
+                    Task::done(Message::NewLayerShell { settings, id })
+                }
+                SurfaceChange::Close(id) => window::close(id),
             });
-        }));
+        }
+        Task::batch(tasks)
+    }
+
+    fn view(&self, id: window::Id) -> Element<'_, Message> {
+        self.surfaces.view(id, &self.stack, self.now)
+    }
+
+    fn schedule_refresh(&mut self) -> Task<Message> {
+        if std::mem::replace(&mut self.refresh_pending, true) {
+            return Task::none();
+        }
+        Task::perform(tokio::time::sleep(DEBOUNCE), |()| Message::Refresh)
+    }
+
+    /// Draws the tracker's effects, and sets the timer for its next
+    /// deadline.
+    fn apply(&mut self, effects: Vec<Effect>) -> Option<Task<Message>> {
+        for effect in effects {
+            match effect {
+                Effect::Show { id, card } => {
+                    let side = self.sides.side(&id.port).expect(
+                        "every port in a reading has a side: a refresh stops the popup otherwise",
+                    );
+                    if self.stack.show(&id, side, &card, self.now) == Shown::OnScreen {
+                        // An update of a card on screen; a new card is
+                        // logged when it appears (`Message::Frame`).
+                        eprintln!("{id}: {card}");
+                    }
+                }
+                Effect::Hide { id } => self.stack.hide(&id, self.now),
+            }
+        }
+        self.tick += 1;
+        let deadline = self.tracker.next_deadline(self.now)?;
+        let tick = self.tick;
+        let delay = deadline.saturating_duration_since(self.now);
+        Some(Task::perform(tokio::time::sleep(delay), move |()| {
+            Message::Tick(tick)
+        }))
     }
 }

@@ -16,9 +16,22 @@ serde_json = "1"
 toml = "1"
 dirs = "7"
 clap = { version = "4", features = ["derive"] }
-gtk4 = { version = "0.11", features = ["v4_12"] }
-gtk4-layer-shell = "0.9"
-glib-unix = "0.22"
+# No tiny-skia: without a GPU driver iced would fall back to it, and it
+# presents through an alpha-less buffer (an opaque strip down the edge).
+# No x11: the popup is Wayland-only.
+iced = { version = "0.14", default-features = false, features = ["wgpu", "wayland", "crisp", "web-colors", "advanced", "tokio"] }
+iced_exwlshell = "=0.21.4"
+iced_wayland_subscriber = "=0.21.4"
+# wgpu as iced renders with it (re-exported), for the startup adapter check.
+iced_wgpu = "0.14"
+# iced's text stack, to measure the cards' line width in their font.
+iced_graphics = "0.14"
+# The desktop's sans-serif face (`fc-match sans-serif`).
+fontconfig = "0.11"
+tokio = { version = "1", features = ["time", "rt"] }
+rustix = { version = "1", features = ["event", "fs"] }
+# Only with RUST_LOG set, e.g. to see the surface format iced_wgpu picks.
+env_logger = "0.11"
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "staging"] }
 
