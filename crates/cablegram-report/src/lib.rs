@@ -72,7 +72,8 @@ pub mod log_setup {
     /// `RUST_LOG=iced_wgpu=info`). Its own lines are those whose target
     /// starts with its crate name (`program`, with `_` for `-`), the
     /// filter's own rule (env_filter matches a module by prefix), and start
-    /// with `program: `; others start with their target. When stderr is
+    /// with `program: ` (`source`), except in the journal, which names the
+    /// program itself; others start with their target. When stderr is
     /// the journal, every line starts with its record's syslog priority,
     /// `<4>` for a warning (sd-daemon(3)), so `journalctl -p warning` lists
     /// the problems whole, a panic included.
@@ -86,12 +87,7 @@ pub mod log_setup {
             .parse_env(env_logger::Env::default())
             .format(move |out, record| {
                 let priority = to_journal.then(|| syslog_priority(record.level()));
-                let target = record.target();
-                let source = if target.starts_with(&module) {
-                    program
-                } else {
-                    target
-                };
+                let source = source(to_journal, program, record.target());
                 let message = record.args().to_string();
                 out.write_all(lines(priority, source, &message).as_bytes())
             })
@@ -115,20 +111,36 @@ pub mod log_setup {
         }
     }
 
+    /// What a line from `target` starts with, in `program`'s log: the
+    /// target, for another crate's line; for the program's own line (its
+    /// crate name, with `_` for `-`, starts the target, as the filter
+    /// matches it), the program, except in the journal, which names the
+    /// program of each line itself.
+    fn source<'a>(to_journal: bool, program: &'a str, target: &'a str) -> Option<&'a str> {
+        let own = target.starts_with(&program.replace('-', "_"));
+        match (own, to_journal) {
+            (true, true) => None,
+            (true, false) => Some(program),
+            (false, _) => Some(target),
+        }
+    }
+
     /// `message` from `source` as log lines, each ending in a newline and
-    /// starting with `<priority>` when there is one, then `source: `.
-    /// journald takes each line of a stream as its own entry, at the
-    /// priority it starts with (systemd.exec(5), `SyslogLevelPrefix=`),
-    /// so every line carries it.
-    fn lines(priority: Option<u8>, source: &str, message: &str) -> String {
-        let prefix = priority.map_or(String::new(), |p| format!("<{p}>"));
+    /// starting with `<priority>` when there is one, then `source: ` when
+    /// there is one. journald takes each line of a stream as its own entry,
+    /// at the priority it starts with (systemd.exec(5),
+    /// `SyslogLevelPrefix=`), so every line carries it.
+    fn lines(priority: Option<u8>, source: Option<&str>, message: &str) -> String {
+        let priority = priority.map_or(String::new(), |p| format!("<{p}>"));
+        let source = source.map_or(String::new(), |s| format!("{s}: "));
+        let prefix = format!("{priority}{source}");
         let mut lines: Vec<&str> = message.lines().collect();
         if lines.is_empty() {
             lines.push("");
         }
         lines
             .iter()
-            .map(|line| format!("{prefix}{source}: {line}\n"))
+            .map(|line| format!("{prefix}{line}\n"))
             .collect()
     }
 
@@ -163,13 +175,35 @@ pub mod log_setup {
             assert_eq!(
                 lines(
                     Some(3),
-                    "cablegram",
+                    Some("iced_wgpu"),
                     "config.toml: TOML parse error\n  |\nside must be left"
                 ),
-                "<3>cablegram: config.toml: TOML parse error\n<3>cablegram:   |\n<3>cablegram: side must be left\n"
+                "<3>iced_wgpu: config.toml: TOML parse error\n<3>iced_wgpu:   |\n<3>iced_wgpu: side must be left\n"
             );
-            assert_eq!(lines(None, "cablegram", "ready"), "cablegram: ready\n");
-            assert_eq!(lines(Some(3), "cablegram", ""), "<3>cablegram: \n");
+            assert_eq!(
+                lines(None, Some("cablegram"), "ready"),
+                "cablegram: ready\n"
+            );
+            assert_eq!(lines(Some(3), Some("cablegram"), ""), "<3>cablegram: \n");
+        }
+
+        /// journald names the program of each line itself, so in the
+        /// journal a program's own lines carry only their priority.
+        #[test]
+        fn in_the_journal_own_lines_are_not_named_twice() {
+            assert_eq!(source(true, "cablegram", "cablegram::input"), None);
+            assert_eq!(
+                source(false, "cablegram", "cablegram::input"),
+                Some("cablegram")
+            );
+            assert_eq!(
+                source(true, "cablegram", "wgpu_core::device"),
+                Some("wgpu_core::device")
+            );
+            assert_eq!(
+                lines(Some(4), None, "port1: no data"),
+                "<4>port1: no data\n"
+            );
         }
 
         #[test]

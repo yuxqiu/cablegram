@@ -248,3 +248,8 @@
 
 - Committed the settle rule, USB socket cards, the popup's own sysfs reader, blocked-device cards and the logging work ("feat: settle cards before showing them, and add USB socket cards"); CI passed on it.
 - Set the workspace version to 0.3.0 for the release; v0.3.0 published from this commit.
+
+## 2026-12-03 04:40 UTC
+
+- The helper's journal showed the program name twice (`cablegram-powerd[pid]: cablegram-powerd: …`): in the journal a program's own lines now carry only their priority (`log_setup::source`); elsewhere they keep `program: `. New test; checked on the built binary with `JOURNAL_STREAM` pointing at stderr's file. Uncommitted.
+- The user's journal shows the UCSI firmware failing: the helper's GET_CONNECTOR_STATUS through debugfs returns EIO, some GET_PDOS answers don't start with vSafe5V (rejected as designed), and the kernel's own UCSI driver logs `GET_CONNECTOR_STATUS failed (-5)` and `unknown error 0`. Older boots (Nov 27-28) have no UCSI errors; the first kernel one is 2026-12-01 10:32, 8.5 h after the helper first started; one came while the helper was stopped. Researching online.
