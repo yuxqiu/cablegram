@@ -253,3 +253,8 @@
 
 - The helper's journal showed the program name twice (`cablegram-powerd[pid]: cablegram-powerd: …`): in the journal a program's own lines now carry only their priority (`log_setup::source`); elsewhere they keep `program: `. New test; checked on the built binary with `JOURNAL_STREAM` pointing at stderr's file. Uncommitted.
 - The user's journal shows the UCSI firmware failing: the helper's GET_CONNECTOR_STATUS through debugfs returns EIO, some GET_PDOS answers don't start with vSafe5V (rejected as designed), and the kernel's own UCSI driver logs `GET_CONNECTOR_STATUS failed (-5)` and `unknown error 0`. Older boots (Nov 27-28) have no UCSI errors; the first kernel one is 2026-12-01 10:32, 8.5 h after the helper first started; one came while the helper was stopped. Researching online.
+
+## 2026-12-28 04:25 UTC
+
+- The NixOS and Home Manager modules' default packages were the flake's own builds (its own nixpkgs import), so overlays and pinned packages in the consumer's package set never reached their dependencies. They are now built from the `pkgs` each module receives; `packages.<system>` is unchanged. Checked: `nix flake check` passes; with plain nixpkgs each module default is the flake package's derivation, and a consumer overlay on one dependency changes it.
+- Version set to 0.3.1 for the release.

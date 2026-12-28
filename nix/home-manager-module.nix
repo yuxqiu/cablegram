@@ -1,5 +1,4 @@
 # Runs cablegram in the user's graphical session.
-{ self }:
 {
   config,
   lib,
@@ -25,8 +24,8 @@ in
     enable = lib.mkEnableOption "cablegram, a card at the screen edge when something is plugged into a USB port";
     package = lib.mkOption {
       type = lib.types.package;
-      default = self.packages.${pkgs.stdenv.hostPlatform.system}.cablegram;
-      defaultText = lib.literalExpression "cablegram.packages.\${system}.cablegram";
+      default = (import ./packages.nix { inherit pkgs; }).cablegram;
+      defaultText = lib.literalMD "cablegram built from this configuration's `pkgs`";
       description = "The cablegram package.";
     };
     sides = lib.mkOption {

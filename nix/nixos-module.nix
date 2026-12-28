@@ -1,7 +1,6 @@
 # Runs cablegram-powerd as root. It needs root because the only way to read the
 # charger's power profiles on firmware that hides them is the kernel's UCSI
 # debugfs interface (docs/DECISIONS.md).
-{ self }:
 {
   config,
   lib,
@@ -16,8 +15,8 @@ in
     enable = lib.mkEnableOption "cablegram-powerd, which publishes USB-C power contracts for cablegram";
     package = lib.mkOption {
       type = lib.types.package;
-      default = self.packages.${pkgs.stdenv.hostPlatform.system}.cablegram-powerd;
-      defaultText = lib.literalExpression "cablegram.packages.\${system}.cablegram-powerd";
+      default = (import ./packages.nix { inherit pkgs; }).cablegram-powerd;
+      defaultText = lib.literalMD "cablegram-powerd built from this configuration's `pkgs`";
       description = "The cablegram-powerd package.";
     };
   };

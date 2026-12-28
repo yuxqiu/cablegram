@@ -54,8 +54,8 @@
         }
       );
 
-      nixosModules.default = import ./nix/nixos-module.nix { inherit self; };
-      homeManagerModules.default = import ./nix/home-manager-module.nix { inherit self; };
+      nixosModules.default = ./nix/nixos-module.nix;
+      homeManagerModules.default = ./nix/home-manager-module.nix;
 
       checks = forAllSystems (
         pkgs:

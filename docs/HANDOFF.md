@@ -1,9 +1,10 @@
 # Handoff
 
-Last updated: 2026-12-03 04:32 UTC
+Last updated: 2026-12-28 04:25 UTC
 
 ## Current state
 
+- **Module packages from the consumer's `pkgs` (v0.3.1).** Both modules' `package` defaults call `nix/packages.nix` with the `pkgs` they receive, so the consumer's overlays and pins reach cablegram's dependencies; `packages.<system>` is unchanged.
 - **Workspace.**
   - `crates/ucsi`: pure UCSI encoding and decoding: typed status, two-page PDO reads.
   - `crates/cablegram-report`: what both binaries share: `PortPower` (the report file), `PortName`, report naming and atomic writing, the kernel's sysfs text rules (`kernel_text`) and logging (`log_setup`).
